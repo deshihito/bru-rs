@@ -331,7 +331,7 @@ impl<'a> Executor<'a> {
         let mut url_str = ctx.interpolate(&item.request.url);
         for p in item.request.params.iter().filter(|p| p.enabled && p.kind == "path") {
             let name = ctx.interpolate(&p.name);
-            let value = ctx.interpolate(p.value_str());
+            let value = ctx.interpolate(&p.value);
             url_str = url_str.replace(&format!(":{name}"), &value);
         }
         let mut url = match reqwest::Url::parse(&url_str) {
@@ -347,7 +347,7 @@ impl<'a> Executor<'a> {
         {
             let mut qp = url.query_pairs_mut();
             for p in item.request.params.iter().filter(|p| p.enabled && p.kind == "query") {
-                qp.append_pair(&ctx.interpolate(&p.name), &ctx.interpolate(p.value_str()));
+                qp.append_pair(&ctx.interpolate(&p.name), &ctx.interpolate(&p.value));
             }
             if auth.mode == "apikey" {
                 if let Some((k, v, placement)) = &auth.apikey {
@@ -440,12 +440,16 @@ impl<'a> Executor<'a> {
                                         .file_name()
                                         .map(|f| f.to_string_lossy().to_string())
                                         .unwrap_or_else(|| "file".to_string());
-                                    let mut part = reqwest::blocking::multipart::Part::bytes(bytes)
-                                        .file_name(fname);
+                                    let mut part = reqwest::blocking::multipart::Part::bytes(bytes.clone())
+                                        .file_name(fname.clone());
                                     if !p.content_type.is_empty() {
-                                        if let Ok(m) = part.mime_str(&p.content_type) {
-                                            part = m;
-                                        }
+                                        // mime_str consumes the part; on an invalid
+                                        // mime string fall back to the part without it
+                                        part = match part.mime_str(&p.content_type) {
+                                            Ok(m) => m,
+                                            Err(_) => reqwest::blocking::multipart::Part::bytes(bytes)
+                                                .file_name(fname),
+                                        };
                                     }
                                     form = form.part(name.clone(), part);
                                 }

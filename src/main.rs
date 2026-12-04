@@ -101,7 +101,7 @@ fn parse_run_args(args: &[String]) -> Result<RunArgs, String> {
             Some((f, v)) if f.starts_with("--") => (f.to_string(), Some(v.to_string())),
             _ => (arg.clone(), None),
         };
-        let mut take_value = |i: &mut usize| -> Result<String, String> {
+        let take_value = |i: &mut usize| -> Result<String, String> {
             if let Some(v) = &inline_val {
                 return Ok(v.clone());
             }
@@ -331,6 +331,28 @@ fn run_command(args: &[String]) -> ExitCode {
     let total_before_unsupported = items.len();
     items.retain(|item| item.req_type != "grpc-request" && item.req_type != "ws-request");
     let unsupported_count = total_before_unsupported - items.len();
+
+    // Requests carrying their own JavaScript (script:pre-request,
+    // script:post-response, tests) are not executed in v1: the JS would
+    // change the request/results, so running them silently would be wrong.
+    // They are excluded from the run and reported explicitly instead.
+    let mut js_skipped: Vec<String> = Vec::new();
+    items.retain(|item| {
+        let has_js = [&item.request.script_req, &item.request.script_res, &item.request.tests]
+            .iter()
+            .any(|s| s.as_deref().map(|t| !t.trim().is_empty()).unwrap_or(false));
+        if has_js {
+            js_skipped.push(item.name.clone());
+        }
+        !has_js
+    });
+    if !js_skipped.is_empty() {
+        eprintln!(
+            "[bru-rs] note: {} request(s) skipped (JavaScript is not supported in v1): {}",
+            js_skipped.len(),
+            js_skipped.join(", ")
+        );
+    }
 
     let base_ctx = VarContext {
         env_vars,

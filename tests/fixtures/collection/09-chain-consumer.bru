@@ -1,0 +1,20 @@
+meta {
+  name: Chain Consumer
+  type: http
+  seq: 9
+}
+
+get {
+  url: {{baseUrl}}/echo
+  body: none
+  auth: none
+}
+
+headers {
+  XToken: {{chainedToken}}
+}
+
+assert {
+  res.status: eq 200
+  res.body.headers.xtoken: eq chained-value-123
+}

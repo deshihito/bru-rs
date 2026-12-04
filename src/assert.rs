@@ -57,7 +57,7 @@ pub struct RequestInfo {
     pub url: String,
 }
 
-const OPERATORS: [&str; 27] = [
+const OPERATORS: [&str; 28] = [
     "eq", "neq", "gt", "gte", "lt", "lte", "in", "notIn", "contains", "notContains", "length",
     "matches", "notMatches", "startsWith", "endsWith", "between", "isEmpty", "isNotEmpty",
     "isNull", "isUndefined", "isDefined", "isTruthy", "isFalsy", "isJson", "isNumber", "isString",

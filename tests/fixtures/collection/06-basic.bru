@@ -1,0 +1,21 @@
+meta {
+  name: Basic Auth
+  type: http
+  seq: 6
+}
+
+get {
+  url: {{baseUrl}}/protected/basic
+  body: none
+  auth: basic
+}
+
+auth:basic {
+  username: {{basicUser}}
+  password: {{basicPass}}
+}
+
+assert {
+  res.status: eq 200
+  res.body.ok: eq true
+}

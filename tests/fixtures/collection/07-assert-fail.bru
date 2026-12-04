@@ -1,0 +1,16 @@
+meta {
+  name: Assert Fail
+  type: http
+  seq: 7
+}
+
+get {
+  url: {{baseUrl}}/echo
+  body: none
+  auth: none
+}
+
+assert {
+  res.status: eq 201
+  res.body.method: eq GET
+}

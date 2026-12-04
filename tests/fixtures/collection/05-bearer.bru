@@ -1,0 +1,20 @@
+meta {
+  name: Bearer Auth
+  type: http
+  seq: 5
+}
+
+get {
+  url: {{baseUrl}}/protected/bearer
+  body: none
+  auth: bearer
+}
+
+auth:bearer {
+  token: {{apiToken}}
+}
+
+assert {
+  res.status: eq 200
+  res.body.ok: eq true
+}

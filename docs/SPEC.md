@@ -141,4 +141,28 @@ item = {
 
 - `vars { key: value ... }` — 通常変数
 - `vars:secret [ name1, name2 ]` — 秘密変数の**名前だけ**を宣言。値
-...[truncated 11014 chars]
+
+<!-- 編集注記: 本 SPEC は初回インポート時点で §4.2 以降が欠落している（§5〜§8 は未記載）。実装は ref-bruno のソースを直接の根拠としており、実機突き合わせで確定した差異は以下の §9 に集約する。 -->
+
+## 9. 既知の差異（本家 v1.16.0 実機突き合わせ、2026-12-04）
+
+突き合わせ条件: `@usebruno/cli` v1.16.0（npm 一時導入）と bru-rs を、同一のフィクスチャコレクション（`tests/fixtures/collection`、ローカル echo サーバー `tests/fixtures/echo_server.py`）で実行し、終了コード・リクエスト毎の成否・assert 結果・JSON レポートを比較した。再現テストは `tests/integration.rs`。
+
+### 9.1 本家のバグを再現していないもの（意図された挙動側に倒した）
+
+1. **`query {}` ブロックのパラメータを本家は送信しない。** v1.16.0 の CLI は query ブロックをパースして補間までするが、URL へ付加するコードが存在しない（`bruno-cli/src/runner/prepare-request.js` に適用箇所なし）。bru-rs は付加する。フィクスチャ 01-get-echo の `res.body.query.extra` は本家のみ fail する（本家 3 件 fail / bru-rs 2 件 fail の差分はこの 1 件のみ）。
+2. **`params:path` / `params:query` ブロックを本家は受理できない。** v1.16.0 同梱の `@usebruno/lang` 0.12.0 では文法規則 `params` が `BruFile` から到達不能で、フォルダ再帰実行では全体がパースエラーで異常終了し、単体指定では対象リクエストが failed になる。bru-rs は ref-bruno（新しめ）の文法に従い受理し、パスパラメータ置換とクエリ付加を行う（フィクスチャは `tests/fixtures/divergence/04-path-param.bru` に分離）。
+
+### 9.2 形式・集計の差異（実測で確定）
+
+3. **JSON レポートの summary 集計。** bru-rs は bruno-common の `getRunnerSummary` 準拠（§1 の指定どおり）で、assert 失敗を `failedRequests` に計上し 18 フィールドを出す。v1.16.0 CLI 自身の `printRunSummary` は、assert/test を持つリクエストは assert が失敗しても `passedRequests` に数え（failed になるのは「エラーかつ assert/test なし」の場合のみ）、9 フィールドのみを出す。終了コードは両者とも失敗時 1 で一致。result エントリは bru-rs が追加フィールド（`name` / `path` / `status` / `runDuration`、response の `duration` / `size` / `httpVersion` / `url`、request の `data`）を持つが、本家にある核フィールド（`summary` / `results`、request の method/url/headers、response の status/statusText/headers/data/responseTime、`assertionResults` のキー一式、error、test.filename、suitename、testResults）は同一。
+4. **JavaScript の扱い。** 本家は script/tests を実行する。bru-rs v1 は自前の `script:pre-request` / `script:post-response` / `tests` を持つリクエストを実行せず、stderr に `[bru-rs] note: ... JavaScript is not supported in v1` と明示して集計から除外する。継承（collection/folder）スクリプトについては note のみ出し、リクエストは実行する。
+
+### 9.3 一致を確認したもの
+
+5. **フォーム値の型。** form-urlencoded の値は文字列として扱われ、`res.body.form.count: eq 3`（数値）は本家・bru-rs ともに fail する（chai の厳密等価 `expected '3' to equal 3`、文面まで一致）。
+6. GET/POST（JSON・フォーム）、headers、bearer/basic 認証、環境変数と `{{var}}` 補間、宣言的 assert の成功系・失敗系、`vars:post-response` の連鎖は、リクエスト毎の成否と assert 結果が本家と一致した。
+
+### 9.4 突き合わせで見つけて直した実装側の不具合
+
+7. **辞書ブロックの誤判定。** パーサが `body:` 前缀のブロックを一律テキストブロックとして扱い、`body:form-urlencoded` / `body:multipart-form`（辞書ブロック）のペアが読めず、フォームボディが空で送信されていた。テキストブロックを文法どおりの列挙（body, body:json, body:text, body:xml, body:sparql, body:graphql, body:graphql:vars 等）に修正した。

@@ -1,0 +1,22 @@
+meta {
+  name: Post Form
+  type: http
+  seq: 3
+}
+
+post {
+  url: {{baseUrl}}/echo
+  body: formUrlEncoded
+  auth: none
+}
+
+body:form-urlencoded {
+  field: value-{{who}}
+  count: 3
+}
+
+assert {
+  res.status: eq 200
+  res.body.form.field: eq value-world
+  res.body.form.count: eq 3
+}

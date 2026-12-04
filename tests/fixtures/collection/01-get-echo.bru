@@ -1,0 +1,27 @@
+meta {
+  name: Get Echo
+  type: http
+  seq: 1
+}
+
+get {
+  url: {{baseUrl}}/echo?from=url
+  body: none
+  auth: none
+}
+
+headers {
+  XCustom: hello-{{who}}
+}
+
+query {
+  extra: yes
+}
+
+assert {
+  res.status: eq 200
+  res.body.method: eq GET
+  res.body.headers.xcustom: eq hello-world
+  res.body.query.from: eq url
+  res.body.query.extra: eq yes
+}

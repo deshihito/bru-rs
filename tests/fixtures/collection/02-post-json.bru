@@ -1,0 +1,26 @@
+meta {
+  name: Post Json
+  type: http
+  seq: 2
+}
+
+post {
+  url: {{baseUrl}}/echo
+  body: json
+  auth: none
+}
+
+body:json {
+  {
+    "name": "{{who}}",
+    "n": 42,
+    "nested": { "flag": true }
+  }
+}
+
+assert {
+  res.status: eq 200
+  res.body.body.name: eq world
+  res.body.body.n: eq 42
+  res.body.body.nested.flag: eq true
+}

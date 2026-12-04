@@ -78,9 +78,22 @@ impl ParsedFile {
 }
 
 fn is_text_block(name: &str) -> bool {
-    matches!(name, "body" | "tests" | "docs" | "example")
-        || name.starts_with("body:")
-        || name.starts_with("script:")
+    // Text blocks per the bruno-lang v2 grammar. Note that body:form-urlencoded,
+    // body:multipart-form, body:file, body:grpc and body:ws are *dictionary*
+    // blocks, so a blanket `body:` prefix check would be wrong.
+    matches!(
+        name,
+        "body"
+            | "body:json"
+            | "body:text"
+            | "body:xml"
+            | "body:sparql"
+            | "body:graphql"
+            | "body:graphql:vars"
+            | "tests"
+            | "docs"
+            | "example"
+    ) || name.starts_with("script:")
 }
 
 /// Remove up to `spaces` leading spaces from each line (outdentString in
@@ -256,7 +269,7 @@ pub fn parse_bru(input: &str) -> Result<ParsedFile, String> {
                         items.push(inner.to_string());
                     }
                 }
-                let mut list_closed = value.ends_with(']') && value.len() > 1;
+                let list_closed = value.ends_with(']') && value.len() > 1;
                 while !list_closed && i < lines.len() {
                     let il = lines[i].trim();
                     i += 1;
@@ -267,7 +280,6 @@ pub fn parse_bru(input: &str) -> Result<ParsedFile, String> {
                                 items.push(tok.to_string());
                             }
                         }
-                        list_closed = true;
                         break;
                     }
                     if !il.is_empty() {

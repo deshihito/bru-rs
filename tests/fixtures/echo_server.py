@@ -1,0 +1,93 @@
+#!/usr/bin/env python3
+"""Deterministic echo server for bru-rs comparison tests.
+
+Usage: python3 echo_server.py [port]   (default 18741)
+
+Endpoints:
+  /echo[...]        -> JSON describing the request (method, path, query,
+                       lower-cased headers, body, form)
+  /protected/bearer -> 200 only for `Authorization: Bearer secret-token-123`
+  /protected/basic  -> 200 only for basic auth alice / wonderland
+  /token            -> {"token": "chained-value-123", "user": {"id": 7}}
+"""
+import base64
+import json
+import sys
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import parse_qs, urlparse
+
+BEARER = "Bearer secret-token-123"
+BASIC = "Basic " + base64.b64encode(b"alice:wonderland").decode()
+
+
+class Handler(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+
+    def log_message(self, *args):  # keep stdout clean
+        pass
+
+    def _send_json(self, code, obj):
+        data = json.dumps(obj).encode()
+        self.send_response(code)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
+    def _handle(self):
+        parsed = urlparse(self.path)
+        path = parsed.path
+        length = int(self.headers.get("Content-Length") or 0)
+        raw = self.rfile.read(length) if length else b""
+        headers = {k.lower(): v for k, v in self.headers.items()}
+
+        if path == "/protected/bearer":
+            if headers.get("authorization") == BEARER:
+                self._send_json(200, {"ok": True})
+            else:
+                self._send_json(401, {"ok": False})
+            return
+        if path == "/protected/basic":
+            if headers.get("authorization") == BASIC:
+                self._send_json(200, {"ok": True})
+            else:
+                self._send_json(401, {"ok": False})
+            return
+        if path == "/token":
+            self._send_json(200, {"token": "chained-value-123", "user": {"id": 7}})
+            return
+        if path == "/echo" or path.startswith("/echo/"):
+            body = None
+            if raw:
+                text = raw.decode("utf-8", "replace")
+                try:
+                    body = json.loads(text)
+                except ValueError:
+                    body = text
+            form = None
+            ctype = headers.get("content-type", "")
+            if raw and "application/x-www-form-urlencoded" in ctype:
+                qs = parse_qs(raw.decode("utf-8", "replace"))
+                form = {k: v[0] if len(v) == 1 else v for k, v in qs.items()}
+            query = {k: v[0] if len(v) == 1 else v for k, v in parse_qs(parsed.query).items()}
+            self._send_json(200, {
+                "method": self.command,
+                "path": path,
+                "query": query,
+                "headers": headers,
+                "body": body,
+                "form": form,
+            })
+            return
+        self._send_json(404, {"error": "not found"})
+
+    do_GET = _handle
+    do_POST = _handle
+    do_PUT = _handle
+    do_PATCH = _handle
+    do_DELETE = _handle
+
+
+if __name__ == "__main__":
+    port = int(sys.argv[1]) if len(sys.argv) > 1 else 18741
+    ThreadingHTTPServer(("127.0.0.1", port), Handler).serve_forever()

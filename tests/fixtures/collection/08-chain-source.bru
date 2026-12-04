@@ -1,0 +1,20 @@
+meta {
+  name: Chain Source
+  type: http
+  seq: 8
+}
+
+get {
+  url: {{baseUrl}}/token
+  body: none
+  auth: none
+}
+
+vars:post-response {
+  chainedToken: res.body.token
+}
+
+assert {
+  res.status: eq 200
+  res.body.user.id: eq 7
+}
