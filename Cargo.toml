@@ -14,6 +14,7 @@ reqwest = { version = "0.12", default-features = false, features = ["blocking", 
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order"] }
 regex = "1"
+rquickjs = "0.15"
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
 # auth_ext (OAuth1/OAuth2/NTLM/WSSE/EdgeGrid) crypto primitives
 base64 = "0.22"
