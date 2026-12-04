@@ -4,7 +4,6 @@
 //! docs/SPEC.md for the full specification and the list of v1 deviations.
 
 mod assert;
-#[allow(dead_code)] // wired into the runner by the integration step
 mod auth_ext;
 mod bru;
 mod collection;
@@ -28,6 +27,7 @@ use std::process::ExitCode;
 // Exit codes (ref-bruno/packages/bruno-cli/src/constants.js)
 const EXIT_FAILED_COLLECTION: u8 = 1;
 const EXIT_MISSING_OUTPUT_DIR: u8 = 2;
+const EXIT_INFINITE_LOOP: u8 = 3;
 const EXIT_NOT_IN_COLLECTION: u8 = 4;
 const EXIT_FILE_NOT_FOUND: u8 = 5;
 const EXIT_ENV_NOT_FOUND: u8 = 6;
@@ -72,6 +72,8 @@ fn print_usage() {
     eprintln!();
     eprintln!("Commands:");
     eprintln!("  run [paths...]    Run one or more requests/folders");
+    eprintln!("  import <type>     Not implemented in bru-rs (see docs/SPEC.md §9)");
+    eprintln!("  docs generate     Not implemented in bru-rs (see docs/SPEC.md §9)");
     eprintln!();
     eprintln!("Run `bru run --help` for run options.");
 }
@@ -95,7 +97,7 @@ fn print_run_help() {
     println!("  --delay <ms>            Delay between requests (in milliseconds)");
     println!("  --tags <a,b>            Tags to include in the run");
     println!("  --exclude-tags <a,b>    Tags to exclude from the run");
-    println!("  --sandbox <mode>        Accepted for compatibility; JS is not executed by bru-rs");
+    println!("  --sandbox <mode>        JS sandbox mode (developer/safe); scripts run on QuickJS");
     println!("  --disable-cookies       Disable automatic cookie saving/sending");
     println!("  --noproxy               Disable all proxy settings (collection and system)");
     println!("  --ignore-truststore     With --cacert, use only the custom CA (ignore default truststore)");
@@ -192,7 +194,10 @@ fn fail(msg: &str, code: u8) -> ExitCode {
 fn run_command(args: &[String]) -> ExitCode {
     let opts = match parse_run_args(args) {
         Ok(o) => o,
-        Err(e) => return fail(&e, EXIT_GENERIC),
+        // yargs argument errors exit 1 in the original (measured
+        // against @usebruno/cli v1.16.0: unknown option and missing
+        // option value both exit 1, with the help text printed).
+        Err(e) => return fail(&e, 1),
     };
     let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
     let collection = match load_collection(&cwd) {
@@ -222,9 +227,16 @@ fn run_command(args: &[String]) -> ExitCode {
             ExitCode::from(EXIT_INVALID_FILE)
         })?;
         match parse_env_file(&content) {
-            Ok((vars, _secrets)) => {
+            Ok((vars, secrets)) => {
                 for p in vars.iter().filter(|p| p.enabled) {
                     env_vars.insert(p.name.clone(), p.value_str().to_string());
+                }
+                // vars:secret names enter the map with value '' (the
+                // original's envToJson behavior); they take precedence
+                // over same-named plain vars, and --env-var can inject
+                // the real value later.
+                for name in &secrets {
+                    env_vars.insert(name.clone(), String::new());
                 }
                 Ok(())
             }
@@ -234,6 +246,43 @@ fn run_command(args: &[String]) -> ExitCode {
             }
         }
     };
+    // Default environment fallback (run.js): only when neither --env
+    // nor --env-file was given, bruno.json presets.defaultEnvironment
+    // names the environment to load. The name must be a bare file name;
+    // anything else is warned about and ignored.
+    if opts.env.is_none() && opts.env_file.is_none() {
+        let default_env = collection
+            .bruno_config
+            .get("presets")
+            .and_then(|p| p.get("defaultEnvironment"))
+            .and_then(|v| v.as_str())
+            .map(|s| s.to_string());
+        if let Some(name) = default_env {
+            let is_safe = !name.is_empty()
+                && name != "."
+                && name != ".."
+                && !name.contains('/')
+                && !name.contains('\\')
+                && Path::new(&name).file_name().map(|f| f == name.as_str()).unwrap_or(false);
+            if !is_safe {
+                eprintln!("Ignoring invalid default environment name: {name}");
+            } else {
+                let path = cwd.join("environments").join(format!("{name}.bru"));
+                if path.exists() {
+                    if let Err(code) =
+                        load_env_from(&path, &format!("environments/{name}.bru"))
+                    {
+                        return code;
+                    }
+                    println!("Using default environment: {name}");
+                } else {
+                    eprintln!(
+                        "Configured default environment not found: environments/{name}.bru"
+                    );
+                }
+            }
+        }
+    }
     if let Some(env_file) = &opts.env_file {
         let path = cwd.join(env_file);
         if !path.exists() {
@@ -351,28 +400,6 @@ fn run_command(args: &[String]) -> ExitCode {
     items.retain(|item| item.req_type != "grpc-request" && item.req_type != "ws-request");
     let unsupported_count = total_before_unsupported - items.len();
 
-    // Requests carrying their own JavaScript (script:pre-request,
-    // script:post-response, tests) are not executed in v1: the JS would
-    // change the request/results, so running them silently would be wrong.
-    // They are excluded from the run and reported explicitly instead.
-    let mut js_skipped: Vec<String> = Vec::new();
-    items.retain(|item| {
-        let has_js = [&item.request.script_req, &item.request.script_res, &item.request.tests]
-            .iter()
-            .any(|s| s.as_deref().map(|t| !t.trim().is_empty()).unwrap_or(false));
-        if has_js {
-            js_skipped.push(item.name.clone());
-        }
-        !has_js
-    });
-    if !js_skipped.is_empty() {
-        eprintln!(
-            "[bru-rs] note: {} request(s) skipped (JavaScript is not supported in v1): {}",
-            js_skipped.len(),
-            js_skipped.join(", ")
-        );
-    }
-
     // --client-cert-config: JSON file {enabled, certs:[...]} whose certs are
     // appended to bruno.json's clientCertificates (run.js). Missing file
     // exits 5, invalid JSON exits 10, as in the original.
@@ -456,6 +483,7 @@ fn run_command(args: &[String]) -> ExitCode {
     let items_len = items.len();
     let mut idx = 0usize;
     let mut is_first = true;
+    let mut n_jumps = 0usize;
     while idx < items_len {
         if !is_first {
             if let Some(d) = delay_ms {
@@ -471,7 +499,18 @@ fn run_command(args: &[String]) -> ExitCode {
         let item = items[idx];
         let result = executor.execute(item);
         let failed = result.error.is_some()
-            || result.assertion_results.iter().any(|a| a.status == "fail");
+            || result.assertion_results.iter().any(|a| a.status == "fail")
+            || result.test_results.iter().any(|t| t.status == "fail")
+            || result
+                .pre_request_test_results
+                .iter()
+                .any(|t| t.status == "fail")
+            || result
+                .post_response_test_results
+                .iter()
+                .any(|t| t.status == "fail");
+        let stop_execution = result.stop_execution;
+        let next_request = result.next_request.clone();
         results.push(result);
 
         if opts.bail && failed {
@@ -493,7 +532,38 @@ fn run_command(args: &[String]) -> ExitCode {
             );
             break;
         }
-        idx += 1;
+
+        // bru.runner.stopExecution(): remaining requests are reported
+        // as skipped (reason 'stopExecution') and the run ends.
+        if stop_execution {
+            for r in &items[idx + 1..] {
+                results.push(skipped_result(r, &collection.root_path, "stopExecution"));
+            }
+            break;
+        }
+
+        // bru.runner.setNextRequest(name | null)
+        match next_request {
+            Some(next) => {
+                n_jumps += 1;
+                if n_jumps > 10000 {
+                    eprintln!("Too many jumps, possible infinite loop");
+                    return ExitCode::from(EXIT_INFINITE_LOOP);
+                }
+                match next {
+                    None => break, // setNextRequest(null) ends the run
+                    Some(name) => {
+                        if let Some(pos) = items.iter().position(|it| it.name == name) {
+                            idx = pos;
+                        } else {
+                            eprintln!("Could not find request with name '{name}'");
+                            idx += 1;
+                        }
+                    }
+                }
+            }
+            None => idx += 1,
+        }
     }
 
     for (path, err) in &collection.skipped_files {
@@ -558,12 +628,32 @@ fn normalize_path(p: &Path) -> PathBuf {
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.is_empty() {
+        // The original's yargs demandCommand failure exits 1.
         println!("Bru CLI {VERSION}");
         print_usage();
-        return ExitCode::from(EXIT_GENERIC);
+        return ExitCode::from(1);
     }
     match args[0].as_str() {
         "run" => run_command(&args[1..]),
+        // The original's import command is built on the
+        // @usebruno/converters package (OpenAPI / WSDL / Postman
+        // conversion); porting it is out of scope for bru-rs, so the
+        // command answers explicitly instead of failing obscurely.
+        "import" => {
+            eprintln!(
+                "bru import is not implemented in bru-rs (the original converts OpenAPI/WSDL/Postman collections via @usebruno/converters; see docs/SPEC.md §9)"
+            );
+            ExitCode::from(EXIT_GENERIC)
+        }
+        // The original's docs generate is built on the converters'
+        // brunoToOpenCollection plus bruno-common's generateApiDocsHtml;
+        // same reasoning as import.
+        "docs" => {
+            eprintln!(
+                "bru docs is not implemented in bru-rs (the original generates documentation via @usebruno/converters and @usebruno/common; see docs/SPEC.md §9)"
+            );
+            ExitCode::from(EXIT_GENERIC)
+        }
         "--version" | "-v" => {
             println!("{VERSION}");
             ExitCode::SUCCESS
@@ -574,9 +664,10 @@ fn main() -> ExitCode {
             ExitCode::SUCCESS
         }
         other => {
+            // Unknown commands are yargs errors in the original: exit 1.
             eprintln!("Unknown command: {other}");
             print_usage();
-            ExitCode::from(EXIT_GENERIC)
+            ExitCode::from(1)
         }
     }
 }

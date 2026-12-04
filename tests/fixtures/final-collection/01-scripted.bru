@@ -1,0 +1,45 @@
+meta {
+  name: Scripted
+  type: http
+  seq: 1
+}
+
+get {
+  url: {{baseUrl}}/echo
+  body: none
+  auth: none
+}
+
+headers {
+  XGreeting: placeholder
+  XCollection: {{fromCollection}}
+}
+
+script:pre-request {
+  bru.setVar("greeting", "hello-js");
+  req.setUrl("{{baseUrl}}/echo/rewritten");
+  req.setHeader("XGreeting", "hello-js");
+}
+
+script:post-response {
+  bru.setVar("afterPost", "post-ok");
+  test("post script sees status", function() {
+    expect(res.getStatus()).to.equal(200);
+  });
+}
+
+assert {
+  res.status: eq 200
+  res.body.path: eq /echo/rewritten
+  res.body.headers.xgreeting: eq hello-js
+  res.body.headers.xcollection: eq yes
+}
+
+tests {
+  test("status is 200", function() {
+    expect(res.getStatus()).to.equal(200);
+  });
+  test("runtime var was set by pre-request", function() {
+    expect(bru.getVar("greeting")).to.equal("hello-js");
+  });
+}

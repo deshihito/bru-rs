@@ -1,0 +1,15 @@
+meta {
+  name: Never Runs
+  type: http
+  seq: 17
+}
+
+get {
+  url: {{baseUrl}}/echo/never
+  body: none
+  auth: none
+}
+
+assert {
+  res.status: eq 200
+}

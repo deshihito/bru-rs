@@ -8,9 +8,13 @@
 use crate::assert::{
     eval_var_expr, jsvalue_to_value, run_assertions, AssertionResult, RequestInfo, ResponseInfo,
 };
+use crate::auth_ext::{edgegrid, ntlm, oauth1, oauth2, wsse};
 use crate::bru::{Pair, RequestItem, RootData};
 use crate::collection::Collection;
-use crate::interp::{interpolate_json, VarContext};
+use crate::interp::{interpolate_json, value_to_string, VarContext};
+use crate::jsrt::{
+    run_script, ScriptKind, ScriptRequest, ScriptResponse, ScriptScopes, ScriptTestResult,
+};
 use serde_json::{json, Map, Value};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -349,6 +353,39 @@ fn has_explicit_scheme(url: &str) -> bool {
     }
 }
 
+/// One JS `test()` outcome, in the shape the original puts into
+/// `testResults` / `preRequestTestResults` / `postResponseTestResults`.
+#[derive(Debug, Clone)]
+pub struct TestResultEntry {
+    pub description: String,
+    pub status: String, // pass | fail
+    pub error: Option<String>,
+}
+
+impl TestResultEntry {
+    pub fn to_json(&self) -> Value {
+        let mut m = Map::new();
+        m.insert("description".into(), json!(self.description));
+        m.insert("status".into(), json!(self.status));
+        m.insert(
+            "error".into(),
+            self.error.clone().map(Value::from).unwrap_or(Value::Null),
+        );
+        Value::Object(m)
+    }
+}
+
+fn script_tests_to_entries(tests: &[ScriptTestResult]) -> Vec<TestResultEntry> {
+    tests
+        .iter()
+        .map(|t| TestResultEntry {
+            description: t.name.clone(),
+            status: t.status.clone(),
+            error: t.error.clone(),
+        })
+        .collect()
+}
+
 #[derive(Debug)]
 pub struct RunResult {
     pub test_filename: String,
@@ -367,6 +404,14 @@ pub struct RunResult {
     pub error: Option<String>,
     pub status: String, // pass | error | skipped
     pub assertion_results: Vec<AssertionResult>,
+    pub test_results: Vec<TestResultEntry>,
+    pub pre_request_test_results: Vec<TestResultEntry>,
+    pub post_response_test_results: Vec<TestResultEntry>,
+    /// `bru.runner.setNextRequest(name|null)` signal for the run loop:
+    /// outer None = not called, inner None = stop after this request.
+    pub next_request: Option<Option<String>>,
+    /// `bru.runner.stopExecution()` signal for the run loop.
+    pub stop_execution: bool,
     pub run_duration: f64,
     pub suitename: String,
     pub name: String,
@@ -440,9 +485,34 @@ impl RunResult {
             "assertionResults".into(),
             Value::Array(self.assertion_results.iter().map(|a| a.to_json()).collect()),
         );
-        obj.insert("testResults".into(), json!([]));
-        obj.insert("preRequestTestResults".into(), json!([]));
-        obj.insert("postResponseTestResults".into(), json!([]));
+        obj.insert(
+            "testResults".into(),
+            Value::Array(self.test_results.iter().map(|t| t.to_json()).collect()),
+        );
+        obj.insert(
+            "preRequestTestResults".into(),
+            Value::Array(
+                self.pre_request_test_results
+                    .iter()
+                    .map(|t| t.to_json())
+                    .collect(),
+            ),
+        );
+        obj.insert(
+            "postResponseTestResults".into(),
+            Value::Array(
+                self.post_response_test_results
+                    .iter()
+                    .map(|t| t.to_json())
+                    .collect(),
+            ),
+        );
+        if let Some(next) = &self.next_request {
+            obj.insert(
+                "nextRequestName".into(),
+                next.clone().map(Value::from).unwrap_or(Value::Null),
+            );
+        }
         obj.insert("runDuration".into(), json!(self.run_duration));
         obj.insert("suitename".into(), json!(self.suitename));
         obj.insert("name".into(), json!(self.name));
@@ -528,6 +598,312 @@ fn pairs_to_string_map(pairs: &[Pair]) -> HashMap<String, String> {
     map
 }
 
+fn str_map_to_value_map(m: &HashMap<String, String>) -> Map<String, Value> {
+    m.iter()
+        .map(|(k, v)| (k.clone(), Value::String(v.clone())))
+        .collect()
+}
+
+/// Build the JS scope snapshot for one script run from the current
+/// variable context (mirrors the scope objects bruno-js constructs).
+fn scopes_from_ctx(ctx: &VarContext, collection_name: &str) -> ScriptScopes {
+    let mut collection_vars = str_map_to_value_map(&ctx.collection_vars);
+    collection_vars.insert(
+        "__name__".to_string(),
+        Value::String(collection_name.to_string()),
+    );
+    ScriptScopes {
+        runtime_vars: ctx.runtime.iter().map(|(k, v)| (k.clone(), v.clone())).collect(),
+        env_vars: str_map_to_value_map(&ctx.env_vars),
+        global_env_vars: Map::new(),
+        collection_vars,
+        folder_vars: str_map_to_value_map(&ctx.folder_vars),
+        request_vars: str_map_to_value_map(&ctx.request_vars),
+        process_env: str_map_to_value_map(&ctx.process_env),
+    }
+}
+
+fn value_map_to_str_map(m: &Map<String, Value>) -> HashMap<String, String> {
+    m.iter()
+        .map(|(k, v)| (k.clone(), value_to_string(v)))
+        .collect()
+}
+
+/// Apply a script outcome's scopes back onto the variable context.
+/// Runtime vars keep their JSON types; the string-valued scopes are
+/// stringified (the original keeps them as JS values in memory, but the
+/// .bru-side layers are string maps in this implementation).
+fn apply_scopes(ctx: &mut VarContext, scopes: &ScriptScopes) {
+    ctx.runtime = scopes
+        .runtime_vars
+        .iter()
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect();
+    ctx.env_vars = value_map_to_str_map(&scopes.env_vars);
+    let mut coll = value_map_to_str_map(&scopes.collection_vars);
+    coll.remove("__name__");
+    ctx.collection_vars = coll;
+    ctx.folder_vars = value_map_to_str_map(&scopes.folder_vars);
+    ctx.request_vars = value_map_to_str_map(&scopes.request_vars);
+}
+
+/// Join script segments the way mergeScripts + wrapAndJoinScripts do in
+/// the original: each segment runs in its own async closure, so a
+/// top-level `return` only ends that segment.
+fn wrap_segments(segments: &[&str]) -> String {
+    segments
+        .iter()
+        .filter(|s| !s.trim().is_empty())
+        .map(|s| format!("await (async () => {{\n{s}\n}})();"))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// Print JS test results like logResults in run-single-request.js.
+fn print_test_results(title: &str, results: &[TestResultEntry]) {
+    if results.is_empty() {
+        return;
+    }
+    println!("{title}");
+    for r in results {
+        if r.status == "pass" {
+            println!("   ✓ {}", r.description);
+        } else {
+            println!("   ✕ {}", r.description);
+            if let Some(e) = &r.error {
+                println!("      {e}");
+            }
+        }
+    }
+}
+
+/// Strip JS comments from a JSON text (the `decomment` package used by
+/// prepare-request.js for JSON bodies and GraphQL variables): `//` and
+/// `/* */` comments outside string literals are removed.
+fn decomment(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = String::with_capacity(input.len());
+    let mut i = 0;
+    let mut in_str = false;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_str {
+            out.push(b as char);
+            if b == b'\\' && i + 1 < bytes.len() {
+                out.push(bytes[i + 1] as char);
+                i += 2;
+                continue;
+            }
+            if b == b'"' {
+                in_str = false;
+            }
+            i += 1;
+            continue;
+        }
+        match b {
+            b'"' => {
+                in_str = true;
+                out.push('"');
+                i += 1;
+            }
+            b'/' if i + 1 < bytes.len() && bytes[i + 1] == b'/' => {
+                while i < bytes.len() && bytes[i] != b'\n' {
+                    i += 1;
+                }
+            }
+            b'/' if i + 1 < bytes.len() && bytes[i + 1] == b'*' => {
+                i += 2;
+                while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                    if bytes[i] == b'\n' {
+                        out.push('\n');
+                    }
+                    i += 1;
+                }
+                i = (i + 2).min(bytes.len());
+            }
+            _ => {
+                // copy one UTF-8 char
+                let len = utf8_len(b);
+                out.push_str(&input[i..(i + len).min(input.len())]);
+                i += len;
+            }
+        }
+    }
+    out
+}
+
+fn utf8_len(b: u8) -> usize {
+    if b < 0x80 {
+        1
+    } else if b >> 5 == 0b110 {
+        2
+    } else if b >> 4 == 0b1110 {
+        3
+    } else {
+        4
+    }
+}
+
+/// `URLSearchParams.set` semantics: replace all pairs with this name
+/// (keeping the first occurrence's position) or append when absent.
+fn set_query_param(url: &mut reqwest::Url, name: &str, value: &str) {
+    let existing: Vec<(String, String)> = url
+        .query_pairs()
+        .map(|(k, v)| (k.into_owned(), v.into_owned()))
+        .collect();
+    let mut rebuilt: Vec<(String, String)> = Vec::new();
+    let mut placed = false;
+    for (k, v) in existing {
+        if k == name {
+            if !placed {
+                rebuilt.push((name.to_string(), value.to_string()));
+                placed = true;
+            }
+        } else {
+            rebuilt.push((k, v));
+        }
+    }
+    if !placed {
+        rebuilt.push((name.to_string(), value.to_string()));
+    }
+    let mut qp = url.query_pairs_mut();
+    qp.clear();
+    for (k, v) in &rebuilt {
+        qp.append_pair(k, v);
+    }
+}
+
+/// Segment-wise path parameter substitution, ported from
+/// interpolate-vars.js: a whole `:name` segment is replaced only when a
+/// matching enabled path param has a non-empty value; otherwise the
+/// segment is left untouched. OData-style segments (`Entity('key')`,
+/// `Entity(Key=:name)`) get in-segment replacement under the same rule.
+fn substitute_path_params(url: &str, params: &[crate::bru::ParamPair], ctx: &VarContext) -> String {
+    let path_params: Vec<(String, String)> = params
+        .iter()
+        .filter(|p| p.enabled)
+        .map(|p| (ctx.interpolate(&p.name), ctx.interpolate(&p.value)))
+        .collect();
+    if path_params.is_empty() {
+        return url.to_string();
+    }
+    let resolvable = |name: &str| -> Option<&str> {
+        path_params
+            .iter()
+            .find(|(n, v)| n == name && !v.is_empty())
+            .map(|(_, v)| v.as_str())
+    };
+    // Split off scheme+authority and query.
+    let (head, rest) = match url.find("://") {
+        Some(idx) => {
+            let after = &url[idx + 3..];
+            match after.find('/') {
+                Some(s) => (url[..idx + 3 + s].to_string(), &after[s..]),
+                None => return url.to_string(),
+            }
+        }
+        None => (String::new(), url),
+    };
+    let (path, query) = match rest.find('?') {
+        Some(idx) => (&rest[..idx], Some(&rest[idx..])),
+        None => (rest, None),
+    };
+    let odata_re = regex::Regex::new(r"^[A-Za-z0-9_.-]+\([^)]*\)$").unwrap();
+    let inner_re = regex::Regex::new(r":([a-zA-Z_]\w*)").unwrap();
+    let segments: Vec<String> = path
+        .split('/')
+        .map(|seg| {
+            if let Some(name) = seg.strip_prefix(':') {
+                if !name.is_empty() {
+                    return match resolvable(name) {
+                        Some(v) => v.to_string(),
+                        None => seg.to_string(),
+                    };
+                }
+            }
+            if odata_re.is_match(seg) {
+                let replaced = inner_re.replace_all(seg, |caps: &regex::Captures| {
+                    let raw = caps.get(1).unwrap().as_str();
+                    let name = raw.trim_matches(|c| matches!(c, '\'' | ')' | '"' | '`' | '('));
+                    match resolvable(name) {
+                        Some(v) => v.to_string(),
+                        None => caps.get(0).unwrap().as_str().to_string(),
+                    }
+                });
+                return replaced.into_owned();
+            }
+            seg.to_string()
+        })
+        .collect();
+    format!("{}{}{}", head, segments.join("/"), query.unwrap_or(""))
+}
+
+/// Build the OAuth1 config from the `auth:oauth1` block (snake_case
+/// keys in the .bru file; camelCase accepted as a fallback).
+fn oauth1_config(auth: &crate::bru::AuthConfig, ctx: &VarContext) -> oauth1::OAuth1Config {
+    let raw = auth.raw.get("oauth1");
+    let get = |snake: &str, camel: &str| -> Option<String> {
+        raw.and_then(|m| m.get(snake).or_else(|| m.get(camel)))
+            .map(|v| ctx.interpolate(v))
+            .filter(|s| !s.is_empty())
+    };
+    oauth1::OAuth1Config {
+        consumer_key: get("consumer_key", "consumerKey").unwrap_or_default(),
+        consumer_secret: get("consumer_secret", "consumerSecret").unwrap_or_default(),
+        access_token: get("access_token", "accessToken"),
+        token_secret: get("token_secret", "accessTokenSecret"),
+        callback_url: get("callback_url", "callbackUrl"),
+        verifier: get("verifier", "verifier"),
+        signature_method: get("signature_method", "signatureMethod").unwrap_or_default(),
+        private_key: get("private_key", "privateKey"),
+        timestamp: get("timestamp", "timestamp"),
+        nonce: get("nonce", "nonce"),
+        version: get("version", "version"),
+        realm: get("realm", "realm"),
+        placement: get("placement", "placement"),
+        include_body_hash: raw
+            .and_then(|m| m.get("include_body_hash"))
+            .map(|v| v == "true")
+            .unwrap_or(false),
+    }
+}
+
+/// Build the EdgeGrid config from the `auth:akamai-edgegrid` block
+/// (camelCase keys in the .bru file).
+fn edgegrid_config(auth: &crate::bru::AuthConfig, ctx: &VarContext) -> edgegrid::EdgeGridConfig {
+    let raw = auth.raw.get("akamai-edgegrid");
+    let get = |camel: &str, snake: &str| -> Option<String> {
+        raw.and_then(|m| m.get(camel).or_else(|| m.get(snake)))
+            .map(|v| ctx.interpolate(v))
+            .filter(|s| !s.is_empty())
+    };
+    edgegrid::EdgeGridConfig {
+        access_token: get("accessToken", "access_token").unwrap_or_default(),
+        client_token: get("clientToken", "client_token").unwrap_or_default(),
+        client_secret: get("clientSecret", "client_secret").unwrap_or_default(),
+        // (fields above are plain Strings in auth_ext)
+        base_url: get("baseURL", "base_url"),
+        nonce: get("nonce", "nonce"),
+        timestamp: get("timestamp", "timestamp"),
+        headers_to_sign: get("headersToSign", "headers_to_sign"),
+        max_body_size: raw
+            .and_then(|m| m.get("maxBodySize"))
+            .and_then(|v| v.parse::<usize>().ok()),
+    }
+}
+
+/// HMAC-MD5 (for the NTLM MIC), built from the md-5 crate via hmac.
+fn hmac_md5(key: &[u8], data: &[u8]) -> [u8; 16] {
+    use hmac::{Hmac, Mac};
+    let mut mac =
+        <Hmac<md5::Md5> as Mac>::new_from_slice(key).expect("hmac accepts any key length");
+    mac.update(data);
+    let out = mac.finalize().into_bytes();
+    let mut result = [0u8; 16];
+    result.copy_from_slice(&out);
+    result
+}
+
 pub struct Executor<'a> {
     pub collection: &'a Collection,
     pub base_ctx: VarContext,
@@ -540,6 +916,10 @@ pub struct Executor<'a> {
     system_proxy: SystemProxy,
     /// Built clients cached by their transport configuration signature.
     clients: HashMap<String, reqwest::blocking::Client>,
+    /// OAuth2 token cache for the whole run, keyed like the original's
+    /// tokenStore (credentials id + token endpoint + client + grant):
+    /// a fetched token is reused until it expires.
+    oauth2_cache: HashMap<String, oauth2::TokenResponse>,
 }
 
 impl<'a> Executor<'a> {
@@ -557,6 +937,7 @@ impl<'a> Executor<'a> {
             cookie_jar,
             system_proxy: system_proxy_from_env(),
             clients: HashMap::new(),
+            oauth2_cache: HashMap::new(),
         }
     }
 
@@ -859,6 +1240,198 @@ impl<'a> Executor<'a> {
         s
     }
 
+    /// Fetch (or reuse from the run-wide cache) the OAuth2 token for a
+    /// request and decide its placement, following run-single-request.js:
+    /// header placement formats `{tokenHeaderPrefix} {token}` (trimmed),
+    /// url placement sets the `tokenQueryKey` query parameter.
+    /// Returns (authorization header value, query pair).
+    fn oauth2_token_for(
+        &mut self,
+        auth: &crate::bru::AuthConfig,
+        ctx: &VarContext,
+    ) -> Result<Option<(Option<String>, Option<(String, String)>)>, String> {
+        let raw = auth.raw.get("oauth2").cloned().unwrap_or_default();
+        let get = |k: &str| -> Option<String> {
+            raw.get(k)
+                .map(|v| ctx.interpolate(v))
+                .filter(|s| !s.is_empty())
+        };
+        if get("auto_fetch_token").as_deref() == Some("false") {
+            return Ok(None);
+        }
+        let cfg = oauth2::OAuth2Config {
+            grant_type: get("grant_type").unwrap_or_default(),
+            access_token_url: get("access_token_url").unwrap_or_default(),
+            refresh_token_url: get("refresh_token_url"),
+            authorization_url: get("authorization_url"),
+            callback_url: get("callback_url"),
+            client_id: get("client_id"),
+            client_secret: get("client_secret"),
+            username: get("username"),
+            password: get("password"),
+            scope: get("scope"),
+            state: get("state"),
+            pkce: get("pkce").as_deref() == Some("true"),
+            credentials_placement: get("credentials_placement"),
+            credentials_id: get("credentials_id"),
+            token_source: get("token_source"),
+            code: get("code"),
+            code_verifier: get("code_verifier"),
+            refresh_token: get("refresh_token"),
+            additional_params: auth
+                .oauth2_additional_params
+                .iter()
+                .filter(|p| p.enabled)
+                .map(|p| oauth2::AdditionalParameter {
+                    name: ctx.interpolate(&p.name),
+                    value: ctx.interpolate(&p.value),
+                    enabled: true,
+                    send_in: p.send_in.clone(),
+                })
+                .collect(),
+        };
+        let cache_key = format!(
+            "{}|{}|{}|{}|{}",
+            cfg.credentials_id.as_deref().unwrap_or("credentials"),
+            cfg.access_token_url,
+            cfg.client_id.as_deref().unwrap_or(""),
+            cfg.grant_type,
+            cfg.username.as_deref().unwrap_or("")
+        );
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as i64)
+            .unwrap_or(0);
+        let token_resp = match self
+            .oauth2_cache
+            .get(&cache_key)
+            .filter(|t| !t.is_expired(now_ms))
+        {
+            Some(t) => t.clone(),
+            None => {
+                let client = reqwest::blocking::Client::builder()
+                    .danger_accept_invalid_certs(self.options.insecure)
+                    .build()
+                    .map_err(|e| e.to_string())?;
+                let t = oauth2::fetch_oauth2_token(&cfg, &client)?;
+                self.oauth2_cache.insert(cache_key, t.clone());
+                t
+            }
+        };
+        let token = token_resp
+            .token(cfg.token_source.as_deref())
+            .ok_or("OAuth2 token response did not include a token")?
+            .to_string();
+        if get("token_placement").as_deref() == Some("url") {
+            let key = get("token_query_key").unwrap_or_else(|| "access_token".to_string());
+            Ok(Some((None, Some((key, token)))))
+        } else {
+            let prefix = get("token_header_prefix").unwrap_or_default();
+            let header_value = format!("{prefix} {token}").trim().to_string();
+            Ok(Some((Some(header_value), None)))
+        }
+    }
+
+    /// Drive the NTLM handshake after an initial 401 response.
+    /// Returns the final response when the handshake produced one.
+    fn ntlm_handshake<F>(
+        &self,
+        send: &F,
+        user: &str,
+        password: &str,
+        domain: &str,
+        first_response: Option<&reqwest::blocking::Response>,
+    ) -> Result<Option<reqwest::blocking::Response>, String>
+    where
+        F: Fn(Option<&str>) -> Result<reqwest::blocking::Response, reqwest::Error>,
+    {
+        let extract_token = |resp: &reqwest::blocking::Response| -> Option<Vec<u8>> {
+            for v in resp.headers().get_all("www-authenticate").iter() {
+                let Ok(v) = v.to_str() else { continue };
+                let v = v.trim();
+                if let Some(rest) = v.get(4..).filter(|_| v[..4].eq_ignore_ascii_case("NTLM")) {
+                    let token = rest.trim();
+                    if !token.is_empty() {
+                        if let Ok(bytes) = crate::auth_ext::b64_decode(token) {
+                            return Some(bytes);
+                        }
+                    }
+                }
+            }
+            None
+        };
+        let is_type2 = |b: &[u8]| b.len() > 12 && &b[0..8] == b"NTLMSSP\0" && u32::from_le_bytes([b[8], b[9], b[10], b[11]]) == 2;
+
+        let mut type1_bytes: Vec<u8> = Vec::new();
+        let type2_bytes = match first_response.and_then(extract_token) {
+            Some(bytes) if is_type2(&bytes) => bytes,
+            _ => {
+                type1_bytes = ntlm::build_type1(domain, "");
+                let type1_header = ntlm::authorization_value(&type1_bytes);
+                let resp = send(Some(&type1_header)).map_err(|e| e.to_string())?;
+                if resp.status().as_u16() != 401 {
+                    return Ok(Some(resp));
+                }
+                match extract_token(&resp) {
+                    Some(bytes) if is_type2(&bytes) => bytes,
+                    _ => return Ok(Some(resp)),
+                }
+            }
+        };
+        let challenge = ntlm::parse_type2(&type2_bytes)?;
+        let mut client_challenge = [0u8; 8];
+        if let Ok(mut f) = std::fs::File::open("/dev/urandom") {
+            use std::io::Read;
+            let _ = f.read_exact(&mut client_challenge);
+        } else {
+            let seed = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos() as u64)
+                .unwrap_or(0);
+            client_challenge = seed.to_le_bytes();
+        }
+        let timestamp = challenge
+            .target_info_timestamp()
+            .unwrap_or_else(ntlm::filetime_now);
+        let server_challenge: [u8; 8] = challenge
+            .server_challenge
+            .as_slice()
+            .try_into()
+            .map_err(|_| "invalid Type2 server challenge length".to_string())?;
+        let v2 = ntlm::compute_ntlmv2(
+            password,
+            user,
+            domain,
+            &server_challenge,
+            &client_challenge,
+            timestamp,
+            &challenge.target_info,
+        );
+        let mut type3 = ntlm::build_type3(&ntlm::Type3Params {
+            user,
+            password,
+            domain,
+            workstation: "",
+            challenge: &challenge,
+            client_challenge,
+            timestamp_filetime: Some(timestamp),
+            exported_session_key: None,
+        })?;
+        // MIC over the transcript, placed at offset 72 when a version
+        // field was negotiated (auth_ext leaves it zeroed for us).
+        if challenge.flags & ntlm::NEGOTIATE_VERSION != 0 && type3.len() >= 88 {
+            let mut transcript = Vec::new();
+            transcript.extend_from_slice(&type1_bytes);
+            transcript.extend_from_slice(&type2_bytes);
+            transcript.extend_from_slice(&type3);
+            let mic = hmac_md5(&v2.session_base_key, &transcript);
+            type3[72..88].copy_from_slice(&mic);
+        }
+        let type3_header = ntlm::authorization_value(&type3);
+        let resp = send(Some(&type3_header)).map_err(|e| e.to_string())?;
+        Ok(Some(resp))
+    }
+
     pub fn execute(&mut self, item: &RequestItem) -> RunResult {
         let started = Instant::now();
         let rel = rel_path(&self.collection.root_path, &item.pathname);
@@ -880,6 +1453,11 @@ impl<'a> Executor<'a> {
             error: None,
             status: "error".to_string(),
             assertion_results: Vec::new(),
+            test_results: Vec::new(),
+            pre_request_test_results: Vec::new(),
+            post_response_test_results: Vec::new(),
+            next_request: None,
+            stop_execution: false,
             run_duration: 0.0,
             suitename,
             name: item.name.clone(),
@@ -893,35 +1471,77 @@ impl<'a> Executor<'a> {
         let roots = crate::collection::tree_path(self.collection, &item.pathname);
         let root_refs: Vec<Option<&RootData>> = roots.clone();
 
-        // JS skip notices
-        let mut js_blocks: Vec<&str> = Vec::new();
-        for r in root_refs.iter().flatten() {
-            if r.script_req.as_deref().map(|s| !s.trim().is_empty()).unwrap_or(false) {
-                js_blocks.push("script:pre-request (inherited)");
+        // Combined scripts (mergeScripts in prepare-request.js): the
+        // pre-request chain is always collection → folders → request.
+        // Post-response and tests follow bruno.json `scripts.flow`:
+        // "sequential" keeps that order, the default "sandwich" runs
+        // request → folders (inner first) → collection.
+        let script_flow = self
+            .collection
+            .bruno_config
+            .get("scripts")
+            .and_then(|s| s.get("flow"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("sandwich")
+            .to_string();
+        let outer_first = |pick: &dyn Fn(&RootData) -> Option<&str>,
+                           own: Option<&str>|
+         -> Vec<String> {
+            let mut segs: Vec<String> = Vec::new();
+            for r in root_refs.iter().flatten() {
+                if let Some(s) = pick(r) {
+                    if !s.trim().is_empty() {
+                        segs.push(s.to_string());
+                    }
+                }
             }
-            if r.script_res.as_deref().map(|s| !s.trim().is_empty()).unwrap_or(false) {
-                js_blocks.push("script:post-response (inherited)");
+            if let Some(s) = own {
+                if !s.trim().is_empty() {
+                    segs.push(s.to_string());
+                }
             }
-            if r.tests.as_deref().map(|s| !s.trim().is_empty()).unwrap_or(false) {
-                js_blocks.push("tests (inherited)");
+            segs
+        };
+        let sandwich = |pick: &dyn Fn(&RootData) -> Option<&str>, own: Option<&str>| -> Vec<String> {
+            if script_flow == "sequential" {
+                return outer_first(pick, own);
             }
-        }
-        if item.request.script_req.as_deref().map(|s| !s.trim().is_empty()).unwrap_or(false) {
-            js_blocks.push("script:pre-request");
-        }
-        if item.request.script_res.as_deref().map(|s| !s.trim().is_empty()).unwrap_or(false) {
-            js_blocks.push("script:post-response");
-        }
-        if item.request.tests.as_deref().map(|s| !s.trim().is_empty()).unwrap_or(false) {
-            js_blocks.push("tests");
-        }
-        if !js_blocks.is_empty() {
-            eprintln!(
-                "[bru-rs] note: JavaScript not executed ({}): {}",
-                js_blocks.join(", "),
-                rel
-            );
-        }
+            let mut segs: Vec<String> = Vec::new();
+            if let Some(s) = own {
+                if !s.trim().is_empty() {
+                    segs.push(s.to_string());
+                }
+            }
+            let mut inherited: Vec<String> = Vec::new();
+            for r in root_refs.iter().flatten() {
+                if let Some(s) = pick(r) {
+                    if !s.trim().is_empty() {
+                        inherited.push(s.to_string());
+                    }
+                }
+            }
+            inherited.reverse();
+            segs.extend(inherited);
+            segs
+        };
+        let pre_script = wrap_segments(
+            &outer_first(&|r: &RootData| r.script_req.as_deref(), item.request.script_req.as_deref())
+                .iter()
+                .map(|s| s.as_str())
+                .collect::<Vec<_>>(),
+        );
+        let post_script = wrap_segments(
+            &sandwich(&|r: &RootData| r.script_res.as_deref(), item.request.script_res.as_deref())
+                .iter()
+                .map(|s| s.as_str())
+                .collect::<Vec<_>>(),
+        );
+        let tests_script = wrap_segments(
+            &sandwich(&|r: &RootData| r.tests.as_deref(), item.request.tests.as_deref())
+                .iter()
+                .map(|s| s.as_str())
+                .collect::<Vec<_>>(),
+        );
 
         // Variable layers
         let mut ctx = self.base_ctx.clone();
@@ -957,13 +1577,126 @@ impl<'a> Executor<'a> {
             }
         }
 
-        // URL: interpolate, substitute path params, append query params
-        let mut url_str = ctx.interpolate(&item.request.url);
-        for p in item.request.params.iter().filter(|p| p.enabled && p.kind == "path") {
-            let name = ctx.interpolate(&p.name);
-            let value = ctx.interpolate(&p.value);
-            url_str = url_str.replace(&format!(":{name}"), &value);
+        // ---- Pre-request script -------------------------------------
+        // Runs on the prepared (merged, not yet interpolated) request,
+        // as in run-single-request.js: script first, interpolation after.
+        let body = &item.request.body;
+        let effective_mode: &str = if item.req_type == "graphql-request"
+            && body.graphql_query.is_some()
+            && (body.mode.is_empty() || body.mode == "none")
+        {
+            "graphql"
+        } else {
+            body.mode.as_str()
+        };
+        let mut raw_method = item.request.method.clone();
+        let mut raw_url = item.request.url.clone();
+        let mut raw_headers: Vec<(String, String)> = merged_headers.clone();
+        // Body override from the pre-request script: outer Some = the
+        // script returned a changed request, inner None = body cleared.
+        let mut body_override: Option<Option<Value>> = None;
+        if !pre_script.is_empty() {
+            let initial_body: Option<Value> = match effective_mode {
+                "json" => {
+                    let raw = body.json.clone().unwrap_or_default();
+                    if raw.trim().is_empty() {
+                        None
+                    } else {
+                        Some(
+                            serde_json::from_str::<Value>(&decomment(&raw))
+                                .unwrap_or_else(|_| json!(raw)),
+                        )
+                    }
+                }
+                "text" => body.text.as_deref().map(|t| json!(t)),
+                "xml" => body.xml.as_deref().map(|t| json!(t)),
+                "sparql" => body.sparql.as_deref().map(|t| json!(t)),
+                "formUrlEncoded" => Some(Value::Object(
+                    body.form_url_encoded
+                        .iter()
+                        .filter(|p| p.enabled)
+                        .map(|p| (p.name.clone(), json!(p.value_str())))
+                        .collect(),
+                )),
+                "graphql" => Some(json!({
+                    "query": body.graphql_query.clone().unwrap_or_default(),
+                    "variables": body.graphql_vars.clone().unwrap_or_else(|| "{}".to_string()),
+                })),
+                _ => None,
+            };
+            let sreq = ScriptRequest {
+                method: raw_method.clone(),
+                url: raw_url.clone(),
+                headers: raw_headers.clone(),
+                body: initial_body,
+            };
+            let scopes = scopes_from_ctx(&ctx, &self.collection.name);
+            match run_script(ScriptKind::PreRequest, &pre_script, scopes, Some(&sreq), None) {
+                Ok(out) => {
+                    for line in &out.console_output {
+                        println!("{line}");
+                    }
+                    apply_scopes(&mut ctx, &out.scopes);
+                    self.base_ctx.runtime.clone_from(&ctx.runtime);
+                    self.base_ctx.env_vars.clone_from(&ctx.env_vars);
+                    result.pre_request_test_results = script_tests_to_entries(&out.test_results);
+                    if out.next_request.is_some() {
+                        result.next_request = out.next_request.clone();
+                    }
+                    if out.stop_execution {
+                        result.stop_execution = true;
+                    }
+                    if let Some(new_req) = &out.request {
+                        raw_method = new_req.method.clone();
+                        raw_url = new_req.url.clone();
+                        raw_headers = new_req.headers.clone();
+                        body_override = Some(new_req.body.clone());
+                    }
+                    if out.skip_request {
+                        // bru.runner.skipRequest(): the request is not
+                        // sent; the result is the original's skipped
+                        // shape with the pre-request test results kept.
+                        result.status = "skipped".to_string();
+                        result.skipped = true;
+                        result.resp_status = json!("skipped");
+                        result.resp_status_text =
+                            Some("request skipped via pre-request script".to_string());
+                        result.req_method = Some(raw_method.clone());
+                        result.req_url = Some(raw_url.clone());
+                        result.run_duration = started.elapsed().as_secs_f64();
+                        print_test_results(
+                            "Pre-Request Tests",
+                            &result.pre_request_test_results,
+                        );
+                        return result;
+                    }
+                }
+                Err(e) => {
+                    // Pre-request script errors are request errors in
+                    // the original (early return, status 'error').
+                    eprintln!("[{rel}] Pre-request script error:");
+                    eprintln!("{e}");
+                    println!("{} ({})", strip_extension(&rel), e);
+                    result.error = Some(e);
+                    result.run_duration = started.elapsed().as_secs_f64();
+                    return result;
+                }
+            }
         }
+
+        // URL: interpolate, substitute path params, append query params
+        let mut url_str = ctx.interpolate(&raw_url);
+        url_str = substitute_path_params(
+            &url_str,
+            &item
+                .request
+                .params
+                .iter()
+                .filter(|p| p.kind == "path")
+                .cloned()
+                .collect::<Vec<_>>(),
+            &ctx,
+        );
         // run-single-request.js: prepend http:// when no explicit scheme,
         // then apply settings.encodeUrl.
         if !has_explicit_scheme(&url_str) {
@@ -990,14 +1723,19 @@ impl<'a> Executor<'a> {
             if auth.mode == "apikey" {
                 if let Some((k, v, placement)) = &auth.apikey {
                     if placement == "queryparams" {
-                        qp.append_pair(&ctx.interpolate(k), &ctx.interpolate(v));
+                        // prepare-request.js uses searchParams.set:
+                        // an existing pair with the same name is replaced
+                        let (k, v) = (ctx.interpolate(k), ctx.interpolate(v));
+                        drop(qp);
+                        set_query_param(&mut url, &k, &v);
                     }
                 }
             }
         }
 
-        // Headers (interpolated)
-        let mut headers: Vec<(String, String)> = merged_headers
+        // Headers (interpolated; raw_headers already reflects any
+        // pre-request script rewrite)
+        let mut headers: Vec<(String, String)> = raw_headers
             .iter()
             .map(|(n, v)| (ctx.interpolate(n), ctx.interpolate(v)))
             .collect();
@@ -1010,35 +1748,30 @@ impl<'a> Executor<'a> {
             }
         };
 
-        // Body construction
-        let body = &item.request.body;
+        // Body construction (body / effective_mode were computed before
+        // the pre-request script phase above).
         let mut req_data: Option<Value> = None;
         let mut multipart_form: Option<reqwest::blocking::multipart::Form> = None;
         let mut body_bytes: Option<Vec<u8>> = None;
         let mut body_form: Option<Vec<(String, String)>> = None;
         let mut default_content_type: Option<&str> = None;
 
-        // A graphql-request (meta.type: graphql) whose http block does not
-        // repeat `body: graphql` still sends its body:graphql as GraphQL.
-        let effective_mode: &str =
-            if item.req_type == "graphql-request" && body.graphql_query.is_some()
-                && (body.mode.is_empty() || body.mode == "none")
-            {
-                "graphql"
-            } else {
-                body.mode.as_str()
-            };
         match effective_mode {
             "json" => {
+                // prepare-request.js: the JSON body is decommented, and
+                // an empty (or comment-only) body sends neither a body
+                // nor a Content-Type.
                 let raw = body.json.clone().unwrap_or_default();
-                let text = ctx.interpolate(&raw);
-                req_data = Some(
-                    serde_json::from_str::<Value>(&text)
-                        .map(|v| interpolate_json(&v, &ctx))
-                        .unwrap_or_else(|_| json!(text)),
-                );
-                body_bytes = Some(text.into_bytes());
-                default_content_type = Some("application/json");
+                let text = ctx.interpolate(&decomment(&raw));
+                if !text.trim().is_empty() {
+                    req_data = Some(
+                        serde_json::from_str::<Value>(&text)
+                            .map(|v| interpolate_json(&v, &ctx))
+                            .unwrap_or_else(|_| json!(text)),
+                    );
+                    body_bytes = Some(text.into_bytes());
+                    default_content_type = Some("application/json");
+                }
             }
             "text" => {
                 let text = ctx.interpolate(body.text.as_deref().unwrap_or(""));
@@ -1162,7 +1895,9 @@ impl<'a> Executor<'a> {
                 let query = ctx.interpolate(body.graphql_query.as_deref().unwrap_or(""));
                 let mut obj = Map::new();
                 obj.insert("query".into(), json!(query));
-                let vars_text = ctx.interpolate(body.graphql_vars.as_deref().unwrap_or("{}"));
+                let vars_text = ctx.interpolate(&decomment(
+                    body.graphql_vars.as_deref().unwrap_or("{}"),
+                ));
                 let vars_text = if vars_text.trim().is_empty() { "{}".to_string() } else { vars_text };
                 match serde_json::from_str::<Value>(&vars_text) {
                     Ok(v) => {
@@ -1184,6 +1919,52 @@ impl<'a> Executor<'a> {
             _ => {}
         }
 
+        // Pre-request script body override (req.setBody(...)).
+        if let Some(override_body) = &body_override {
+            multipart_form = None;
+            match override_body {
+                None => {
+                    body_bytes = None;
+                    body_form = None;
+                    req_data = None;
+                }
+                Some(Value::String(s)) => {
+                    let s = ctx.interpolate(s);
+                    req_data = Some(json!(s));
+                    body_form = None;
+                    body_bytes = Some(s.into_bytes());
+                }
+                Some(v) => {
+                    if effective_mode == "formUrlEncoded" {
+                        if let Value::Object(obj) = v {
+                            let pairs: Vec<(String, String)> = obj
+                                .iter()
+                                .map(|(k, val)| (k.clone(), value_to_string(val)))
+                                .collect();
+                            let encoded = pairs
+                                .iter()
+                                .map(|(k, val)| {
+                                    format!("{}={}", form_encode(k), form_encode(val))
+                                })
+                                .collect::<Vec<_>>()
+                                .join("&");
+                            req_data = Some(json!(encoded));
+                            body_form = Some(pairs);
+                            body_bytes = None;
+                        }
+                    } else {
+                        req_data = Some(v.clone());
+                        body_form = None;
+                        body_bytes =
+                            Some(serde_json::to_string(v).unwrap_or_default().into_bytes());
+                        if default_content_type.is_none() {
+                            default_content_type = Some("application/json");
+                        }
+                    }
+                }
+            }
+        }
+
         if !has_content_type {
             if let Some(ct) = default_content_type {
                 if effective_mode != "multipartForm" {
@@ -1202,7 +1983,9 @@ impl<'a> Executor<'a> {
             }
         }
 
-        // Auth headers
+        // Auth dispatch. Failures in oauth1/oauth2/edgegrid setup are
+        // request errors in the original (the request is not sent).
+        let mut ntlm_creds: Option<(String, String, String)> = None;
         match auth.mode.as_str() {
             "basic" => {
                 if let Some((u, p)) = &auth.basic {
@@ -1226,10 +2009,149 @@ impl<'a> Executor<'a> {
                     }
                 }
             }
+            "wsse" => {
+                if let Some((u, p)) = &auth.wsse {
+                    set_header(
+                        &mut headers,
+                        "X-WSSE",
+                        wsse::wsse_header_now(&ctx.interpolate(u), &ctx.interpolate(p)),
+                    );
+                }
+            }
+            "ntlm" => {
+                if let Some((u, p, d)) = &auth.ntlm {
+                    ntlm_creds = Some((
+                        ctx.interpolate(u),
+                        ctx.interpolate(p),
+                        ctx.interpolate(d),
+                    ));
+                }
+            }
+            "oauth1" => {
+                let cfg = oauth1_config(&auth, &ctx);
+                let form_params: Vec<(String, String)> = if effective_mode == "formUrlEncoded" {
+                    body_form.clone().unwrap_or_default()
+                } else {
+                    Vec::new()
+                };
+                let body_text = body_bytes
+                    .as_ref()
+                    .map(|b| String::from_utf8_lossy(b).into_owned())
+                    .unwrap_or_default();
+                match oauth1::authorize(
+                    &cfg,
+                    &raw_method,
+                    &url.to_string(),
+                    &form_params,
+                    Some(&body_text),
+                    None,
+                    None,
+                ) {
+                    Ok(data) => {
+                        match cfg.placement.as_deref().unwrap_or("header") {
+                            "query" => {
+                                for (k, v) in &data.params {
+                                    set_query_param(&mut url, k, v);
+                                }
+                            }
+                            "body" => {
+                                let mut pairs = body_form.clone().unwrap_or_default();
+                                for (k, v) in &data.params {
+                                    if let Some(existing) =
+                                        pairs.iter_mut().find(|(n, _)| n == k)
+                                    {
+                                        existing.1 = v.clone();
+                                    } else {
+                                        pairs.push((k.clone(), v.clone()));
+                                    }
+                                }
+                                let encoded = pairs
+                                    .iter()
+                                    .map(|(k, v)| {
+                                        format!("{}={}", form_encode(k), form_encode(v))
+                                    })
+                                    .collect::<Vec<_>>()
+                                    .join("&");
+                                req_data = Some(json!(encoded));
+                                body_form = Some(pairs);
+                                body_bytes = None;
+                                if effective_mode != "formUrlEncoded" {
+                                    set_header(
+                                        &mut headers,
+                                        "Content-Type",
+                                        "application/x-www-form-urlencoded".to_string(),
+                                    );
+                                }
+                            }
+                            _ => {
+                                set_header(
+                                    &mut headers,
+                                    "Authorization",
+                                    data.to_header(cfg.realm.as_deref()),
+                                );
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        println!("{} ({})", strip_extension(&rel), e);
+                        result.error = Some(e);
+                        result.run_duration = started.elapsed().as_secs_f64();
+                        return result;
+                    }
+                }
+            }
+            "oauth2" => {
+                match self.oauth2_token_for(&auth, &ctx) {
+                    Ok(Some((header_value, query_pair))) => {
+                        if let Some(hv) = header_value {
+                            set_header(&mut headers, "Authorization", hv);
+                        }
+                        if let Some((k, v)) = query_pair {
+                            set_query_param(&mut url, &k, &v);
+                        }
+                    }
+                    Ok(None) => {}
+                    Err(e) => {
+                        println!("{} ({})", strip_extension(&rel), e);
+                        result.error = Some(e);
+                        result.run_duration = started.elapsed().as_secs_f64();
+                        return result;
+                    }
+                }
+            }
+            "akamai-edgegrid" => {
+                let cfg = edgegrid_config(&auth, &ctx);
+                let body_text = if let Some(b) = &body_bytes {
+                    String::from_utf8_lossy(b).into_owned()
+                } else if let Some(pairs) = &body_form {
+                    pairs
+                        .iter()
+                        .map(|(k, v)| format!("{}={}", form_encode(k), form_encode(v)))
+                        .collect::<Vec<_>>()
+                        .join("&")
+                } else {
+                    String::new()
+                };
+                match edgegrid::sign_edgegrid_request(
+                    &cfg,
+                    &raw_method,
+                    &url.to_string(),
+                    &headers,
+                    &body_text,
+                ) {
+                    Ok(sig) => set_header(&mut headers, "Authorization", sig),
+                    Err(e) => {
+                        println!("{} ({})", strip_extension(&rel), e);
+                        result.error = Some(e);
+                        result.run_duration = started.elapsed().as_secs_f64();
+                        return result;
+                    }
+                }
+            }
             "none" | "" => {}
             other => {
                 eprintln!(
-                    "[bru-rs] note: auth mode '{other}' is not supported in v1; sending without it: {rel}"
+                    "[bru-rs] note: auth mode '{other}' is not supported; sending without it: {rel}"
                 );
             }
         }
@@ -1239,7 +2161,7 @@ impl<'a> Executor<'a> {
         for (n, v) in &headers {
             req_headers_map.insert(n.clone(), json!(v));
         }
-        result.req_method = Some(item.request.method.clone());
+        result.req_method = Some(raw_method.clone());
         result.req_url = Some(url.to_string());
         result.req_headers = Some(req_headers_map);
         result.req_data = req_data.clone();
@@ -1270,28 +2192,74 @@ impl<'a> Executor<'a> {
             }
         };
         if self.options.verbose {
-            eprintln!("[verbose] {} {}", item.request.method, url);
+            eprintln!("[verbose] {} {}", raw_method, url);
             for (n, v) in &headers {
                 eprintln!("[verbose] > {n}: {v}");
             }
         }
 
-        let method = reqwest::Method::from_bytes(item.request.method.as_bytes())
+        let method = reqwest::Method::from_bytes(raw_method.as_bytes())
             .unwrap_or(reqwest::Method::GET);
-        let mut request_builder = client.request(method, url.clone());
-        for (n, v) in &headers {
-            request_builder = request_builder.header(n.as_str(), v.as_str());
-        }
-        if let Some(form) = multipart_form {
-            request_builder = request_builder.multipart(form);
-        } else if let Some(pairs) = body_form {
-            request_builder = request_builder.form(&pairs);
-        } else if let Some(bytes) = body_bytes {
-            request_builder = request_builder.body(bytes);
-        }
-
+        // One send attempt; replayable bodies (bytes / form pairs) can be
+        // re-sent for the NTLM handshake, multipart forms cannot.
+        let replayable = multipart_form.is_none();
+        let send_once = |extra_auth: Option<&str>| -> Result<reqwest::blocking::Response, reqwest::Error> {
+            let mut builder = client.request(method.clone(), url.clone());
+            for (n, v) in &headers {
+                builder = builder.header(n.as_str(), v.as_str());
+            }
+            if let Some(a) = extra_auth {
+                builder = builder.header("Authorization", a);
+            }
+            if let Some(pairs) = &body_form {
+                builder = builder.form(pairs);
+            } else if let Some(bytes) = &body_bytes {
+                builder = builder.body(bytes.clone());
+            }
+            builder.send()
+        };
         let send_start = Instant::now();
-        let response = request_builder.send();
+        let mut response = if let Some(form) = multipart_form {
+            let mut builder = client.request(method.clone(), url.clone());
+            for (n, v) in &headers {
+                builder = builder.header(n.as_str(), v.as_str());
+            }
+            builder.multipart(form).send()
+        } else {
+            send_once(None)
+        };
+
+        // NTLM 3-way handshake (Type1 → Type2 → Type3) on the same
+        // client, whose connection pool reuses the keep-alive
+        // connection, as axios-ntlm does. The MIC is computed here over
+        // the full transcript (auth_ext leaves it zeroed): with no key
+        // exchange performed, the session key is the session base key
+        // from compute_ntlmv2, and MIC = HMAC-MD5(session key,
+        // Type1 || Type2 || Type3-with-zero-MIC) at offset 72 when the
+        // server negotiated a version field.
+        if let (Some((nuser, npass, ndomain)), true) = (&ntlm_creds, replayable) {
+            let challenged = response.as_ref().map(|r| {
+                r.status().as_u16() == 401
+                    && r.headers()
+                        .get_all("www-authenticate")
+                        .iter()
+                        .filter_map(|v| v.to_str().ok())
+                        .any(|v| ntlm::is_ntlm_auth_header(v))
+            });
+            if challenged.unwrap_or(false) {
+                if let Ok(handshake) = self.ntlm_handshake(
+                    &send_once,
+                    nuser,
+                    npass,
+                    ndomain,
+                    response.as_ref().ok(),
+                ) {
+                    if let Some(final_resp) = handshake {
+                        response = Ok(final_resp);
+                    }
+                }
+            }
+        }
         let elapsed_ms = send_start.elapsed().as_millis() as u64;
 
         let resp = match response {
@@ -1304,6 +2272,7 @@ impl<'a> Executor<'a> {
                 // runtime vars may have been set by pre-request phase in the
                 // original even on error; nothing to persist here
                 self.base_ctx.runtime.clone_from(&ctx.runtime);
+                self.base_ctx.env_vars.clone_from(&ctx.env_vars);
                 return result;
             }
         };
@@ -1355,17 +2324,25 @@ impl<'a> Executor<'a> {
         let res_info = ResponseInfo {
             status,
             status_text: status_text.clone(),
-            headers: resp_headers,
+            headers: resp_headers.clone(),
             body: data.clone(),
             response_time_ms: elapsed_ms,
         };
         let req_info = RequestInfo {
-            method: item.request.method.clone(),
+            method: raw_method.clone(),
             url: url.to_string(),
         };
 
-        // Post-response vars (before assertions, as in the original)
-        for v in item.request.vars_res.iter().filter(|v| v.enabled) {
+        print_test_results("Pre-Request Tests", &result.pre_request_test_results);
+
+        // Post-response vars (before assertions, as in the original);
+        // inherited roots first (mergeVars order), then the request's.
+        let mut post_vars: Vec<&Pair> = Vec::new();
+        for r in root_refs.iter().flatten() {
+            post_vars.extend(r.vars_res.iter());
+        }
+        post_vars.extend(item.request.vars_res.iter());
+        for v in post_vars.iter().filter(|v| v.enabled) {
             match eval_var_expr(v.value_str(), &req_info, &res_info, &ctx) {
                 Ok(val) => {
                     ctx.runtime.insert(v.name.clone(), jsvalue_to_value(val));
@@ -1375,6 +2352,60 @@ impl<'a> Executor<'a> {
                     // in the app UI; the CLI ignores them
                 }
             }
+        }
+
+        // Post-response script (script:post-response). Its test() calls
+        // land in postResponseTestResults; a script error becomes a
+        // synthetic failed test and execution continues, as in the
+        // original.
+        if !post_script.is_empty() {
+            let sres = ScriptResponse {
+                status,
+                status_text: status_text.clone(),
+                headers: resp_headers.clone(),
+                body: data.clone(),
+                body_text: text.clone(),
+                response_time_ms: elapsed_ms,
+            };
+            let sreq = ScriptRequest {
+                method: raw_method.clone(),
+                url: url.to_string(),
+                headers: headers.clone(),
+                body: req_data.clone(),
+            };
+            let scopes = scopes_from_ctx(&ctx, &self.collection.name);
+            match run_script(
+                ScriptKind::PostResponse,
+                &post_script,
+                scopes,
+                Some(&sreq),
+                Some(&sres),
+            ) {
+                Ok(out) => {
+                    for line in &out.console_output {
+                        println!("{line}");
+                    }
+                    apply_scopes(&mut ctx, &out.scopes);
+                    result.post_response_test_results =
+                        script_tests_to_entries(&out.test_results);
+                    if out.next_request.is_some() {
+                        result.next_request = out.next_request.clone();
+                    }
+                    if out.stop_execution {
+                        result.stop_execution = true;
+                    }
+                }
+                Err(e) => {
+                    eprintln!("[{rel}] Post-response script error:");
+                    eprintln!("{e}");
+                    result.post_response_test_results = vec![TestResultEntry {
+                        description: "Post-Response Script Error".to_string(),
+                        status: "fail".to_string(),
+                        error: Some(e),
+                    }];
+                }
+            }
+            print_test_results("Post-Response Tests", &result.post_response_test_results);
         }
 
         // Assertions
@@ -1398,6 +2429,58 @@ impl<'a> Executor<'a> {
             result.assertion_results = results;
         }
 
+        // Tests script (the `tests` block plus inherited tests). A
+        // script error becomes a synthetic failed test, as in the
+        // original; test() failures are recorded, not thrown.
+        if !tests_script.is_empty() {
+            let sres = ScriptResponse {
+                status,
+                status_text: status_text.clone(),
+                headers: resp_headers.clone(),
+                body: data.clone(),
+                body_text: text.clone(),
+                response_time_ms: elapsed_ms,
+            };
+            let sreq = ScriptRequest {
+                method: raw_method.clone(),
+                url: url.to_string(),
+                headers: headers.clone(),
+                body: req_data.clone(),
+            };
+            let scopes = scopes_from_ctx(&ctx, &self.collection.name);
+            match run_script(
+                ScriptKind::Tests,
+                &tests_script,
+                scopes,
+                Some(&sreq),
+                Some(&sres),
+            ) {
+                Ok(out) => {
+                    for line in &out.console_output {
+                        println!("{line}");
+                    }
+                    apply_scopes(&mut ctx, &out.scopes);
+                    result.test_results = script_tests_to_entries(&out.test_results);
+                    if out.next_request.is_some() {
+                        result.next_request = out.next_request.clone();
+                    }
+                    if out.stop_execution {
+                        result.stop_execution = true;
+                    }
+                }
+                Err(e) => {
+                    eprintln!("[{rel}] Test script error:");
+                    eprintln!("{e}");
+                    result.test_results = vec![TestResultEntry {
+                        description: "Test Script Error".to_string(),
+                        status: "fail".to_string(),
+                        error: Some(e),
+                    }];
+                }
+            }
+            print_test_results("Tests", &result.test_results);
+        }
+
         result.resp_status = json!(status);
         result.resp_status_text = Some(status_text);
         result.resp_http_version = Some(http_version);
@@ -1412,6 +2495,7 @@ impl<'a> Executor<'a> {
 
         // persist runtime var changes for subsequent requests
         self.base_ctx.runtime.clone_from(&ctx.runtime);
+        self.base_ctx.env_vars.clone_from(&ctx.env_vars);
         result
     }
 }
@@ -1444,6 +2528,11 @@ pub fn skipped_result(item: &RequestItem, root: &Path, reason: &str) -> RunResul
         error: None,
         status: "skipped".to_string(),
         assertion_results: Vec::new(),
+        test_results: Vec::new(),
+        pre_request_test_results: Vec::new(),
+        post_response_test_results: Vec::new(),
+        next_request: None,
+        stop_execution: false,
         run_duration: 0.0,
         suitename: strip_extension(&item.pathname.to_string_lossy()),
         name: item.name.clone(),
@@ -1474,6 +2563,11 @@ pub fn skipped_file_result(path: &Path, root: &Path, error: &str) -> RunResult {
         error: Some(error.to_string()),
         status: "skipped".to_string(),
         assertion_results: Vec::new(),
+        test_results: Vec::new(),
+        pre_request_test_results: Vec::new(),
+        post_response_test_results: Vec::new(),
+        next_request: None,
+        stop_execution: false,
         run_duration: 0.0,
         suitename: strip_extension(&rel),
         name: path.file_name().unwrap_or_default().to_string_lossy().to_string(),

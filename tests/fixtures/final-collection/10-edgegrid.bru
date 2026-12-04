@@ -1,0 +1,24 @@
+meta {
+  name: EdgeGrid
+  type: http
+  seq: 10
+}
+
+get {
+  url: {{baseUrl}}/echo
+  body: none
+  auth: akamai-edgegrid
+}
+
+auth:akamai-edgegrid {
+  accessToken: atok
+  clientToken: ctok
+  clientSecret: csec
+}
+
+assert {
+  res.status: eq 200
+  res.body.headers.authorization: contains EG1-HMAC-SHA256 client_token=ctok
+  res.body.headers.authorization: contains access_token=atok
+  res.body.headers.authorization: contains signature=
+}

@@ -85,6 +85,33 @@ pub fn compute_summary(results: &[RunResult]) -> Summary {
                 s.failed_assertions += 1;
             }
         }
+        for t in &r.test_results {
+            s.total_tests += 1;
+            if t.status == "pass" {
+                s.passed_tests += 1;
+            } else {
+                any_failed = true;
+                s.failed_tests += 1;
+            }
+        }
+        for t in &r.pre_request_test_results {
+            s.total_pre_request_tests += 1;
+            if t.status == "pass" {
+                s.passed_pre_request_tests += 1;
+            } else {
+                any_failed = true;
+                s.failed_pre_request_tests += 1;
+            }
+        }
+        for t in &r.post_response_test_results {
+            s.total_post_response_tests += 1;
+            if t.status == "pass" {
+                s.passed_post_response_tests += 1;
+            } else {
+                any_failed = true;
+                s.failed_post_response_tests += 1;
+            }
+        }
         if !any_failed && r.status != "error" {
             s.passed_requests += 1;
         } else if any_failed {
@@ -226,16 +253,22 @@ pub fn make_junit_report(results: &[RunResult]) -> String {
     out.push_str("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n");
     out.push_str("<testsuites>\n");
     for r in results {
-        let total_tests = r.assertion_results.len() as i64;
+        // junit.js: total tests = assertions + pre-request tests +
+        // tests + post-response tests; JS test results become testcases
+        // named by their description.
+        let total_tests = (r.assertion_results.len()
+            + r.test_results.len()
+            + r.pre_request_test_results.len()
+            + r.post_response_test_results.len()) as i64;
         let classname = crate::runner::strip_extension(&r.path);
         let mut failures = 0i64;
         let mut cases = String::new();
+        let case_time = if total_tests > 0 {
+            r.run_duration / total_tests as f64
+        } else {
+            0.0
+        };
         for a in &r.assertion_results {
-            let case_time = if total_tests > 0 {
-                r.run_duration / total_tests as f64
-            } else {
-                0.0
-            };
             cases.push_str(&format!(
                 "  <testcase name=\"{}\" status=\"{}\" classname=\"{}\" time=\"{:.3}\">",
                 xml_escape(&format!("{} {}", a.lhs_expr, a.rhs_expr)),
@@ -248,6 +281,28 @@ pub fn make_junit_report(results: &[RunResult]) -> String {
                 cases.push_str(&format!(
                     "<failure type=\"failure\" message=\"{}\"/>",
                     xml_escape(a.error.as_deref().unwrap_or(""))
+                ));
+            }
+            cases.push_str("</testcase>\n");
+        }
+        for t in r
+            .pre_request_test_results
+            .iter()
+            .chain(r.test_results.iter())
+            .chain(r.post_response_test_results.iter())
+        {
+            cases.push_str(&format!(
+                "  <testcase name=\"{}\" status=\"{}\" classname=\"{}\" time=\"{:.3}\">",
+                xml_escape(&t.description),
+                t.status,
+                xml_escape(&classname),
+                case_time
+            ));
+            if t.status == "fail" {
+                failures += 1;
+                cases.push_str(&format!(
+                    "<failure type=\"failure\" message=\"{}\"/>",
+                    xml_escape(t.error.as_deref().unwrap_or(""))
                 ));
             }
             cases.push_str("</testcase>\n");

@@ -144,7 +144,7 @@ item = {
 - `vars:externalsecrets:<名前> { ... }` — 外部シークレットストア参照。v1 実装対象外
 - `extends <環境名>` — 環境継承。本家は `--env` 指定時に extends チェーンを解決し、祖先の変数を下位に敷く（`bruno-cli/src/utils/environment.js` の `resolveEnvironmentInheritance`）。`--env-file` 指定時は解決しない。v1 実装は extends を無視する
 - 同名変数は後勝ち。ただし secret は通常変数より優先される（`bruno-common/src/utils/environment-variables.ts` の `toVariablesMap`）
-- 実装注記: bru-rs v1 は秘密変数の名前を変数マップに入れないため、`{{名前}}` は未解決のまま残る（本家は空文字列に解決する）。コード読みで確認した差異で、実機突き合わせは未実施
+- 実装: bru-rs も秘密変数の名前を値 `''` で変数マップに入れる（`~` 付きの disabled な secret は入れない）。`--env-var` で実値を注入できる。npm 公開版 v1.16.0 では秘密変数が文字列 `null` に補間される実測結果があるが、これは ref-bruno（`envToJson.js` L137/168 は値 `''`）と異なるため ref 側に合わせた（§9.6 の 14）
 
 ### 4.2 変数の優先順位と補間
 
@@ -160,7 +160,7 @@ item = {
 6. グローバル環境変数（本家のみ。v1 未対応）
 
 - `{{process.env.NAME}}` は上記とは別の名前空間で、プロセス環境から引く。プロセス環境は実環境変数にコレクション直下の `.env` を重ねたもので、`.env` 側が優先する（本家・実装とも）
-- 環境の読み込み順（本家）: `--env-file` →（`--env` / `--env-file` どちらの指定も無い場合のみ `bruno.json` の `presets.defaultEnvironment`）→ `--env`（`--env-file` の変数を上書き）→ `--env-var`（最後に上書き）。v1 実装はデフォルト環境のフォールバックを持たない
+- 環境の読み込み順（本家）: `--env-file` →（`--env` / `--env-file` どちらの指定も無い場合のみ `bruno.json` の `presets.defaultEnvironment`）→ `--env`（`--env-file` の変数を上書き）→ `--env-var`（最後に上書き）。実装もデフォルト環境フォールバックを持つ（run.js L468–502 準拠: 名前が bare file name でない場合は警告して無視、ファイルが無い場合は警告して続行、読み込めた場合は `Using default environment: {名前}` を表示）
 - 環境変数の値は、まず `process.env` に対してだけ補間されてから全体の解決に使われる
 - 補間規則: 未解決の `{{...}}` はそのまま残る。解決された値の中に `{{...}}` を含む場合は再帰的に解決される（実装の再帰深度上限は 10）。`{{$guid}}` 等のモック関数（bruno-common の faker 関数）は本家のみで、v1 未対応
 
@@ -172,7 +172,7 @@ item = {
 
 ### 5.1 コマンド構成
 
-- 本家のコマンドは `run` / `import` / `docs` の3つ（`bruno-cli/src/commands/`）。bru-rs v1 が実装するのは `run` のみで、未知のコマンドは使い方を表示して終了コード 255 で終わる
+- 本家のコマンドは `run` / `import` / `docs` の3つ（`bruno-cli/src/commands/`）。bru-rs が実装するのは `run` のみ。`import` と `docs` は未実装を明示するメッセージを出して終了コード 255 で終わる（§9.6 の 18）。未知のコマンドは使い方を表示して終了コード 1 で終わる（yargs の引数エラーと同じ。§8.6 実測）
 - 引数なしの場合は `Bru CLI {version}` と使い方を表示する
 
 ### 5.2 `bru run` のオプション
@@ -193,12 +193,13 @@ item = {
 | `--tests-only` | test または有効な assert を持つリクエストのみ実行 | 実装（判定方法は下記） |
 | `--delay <ms>` | リクエスト間の待ち時間 | 実装（§8.1 の注記あり） |
 | `--tags <a,b>` / `--exclude-tags <a,b>` | 実効タグでの絞り込み | 実装（下記） |
-| `--sandbox <モード>` | JS サンドボックス選択 | 値を受け取るのみ（JS を実行しないため無効） |
-| `--ignore-truststore` / `--disable-cookies` / `--verbose` / `--noproxy` | 信頼ストア / Cookie / 詳細出力 / プロキシの制御 | フラグとして受理するのみ（§6.6） |
-| `--global-env` / `--global-env-var` / `--workspace-path` / `--client-cert-config` / `--http-version` | グローバル環境、クライアント証明書、HTTP バージョン | 値を読み捨て、note を出して無視 |
-| `--http2` / `--cache-modules` / `--experimental-cache-modules` / `--cache-ssl-session` / `--reporter-skip-*` | 同上 | note を出して無視 |
+| `--sandbox <モード>` | JS サンドボックス選択 | 値を受け取るのみ（QuickJS 実行には影響しない） |
+| `--ignore-truststore` / `--disable-cookies` / `--verbose` / `--noproxy` | 信頼ストア / Cookie / 詳細出力 / プロキシの制御 | 実装（§6.6、§9.5） |
+| `--client-cert-config` / `--http-version` / `--http2` | クライアント証明書、HTTP バージョン | 実装（§9.5） |
+| `--global-env` / `--global-env-var` / `--workspace-path` | グローバル環境 | 値を読み捨て、note を出して無視 |
+| `--cache-modules` / `--experimental-cache-modules` / `--cache-ssl-session` / `--reporter-skip-*` | 同上 | note を出して無視 |
 
-- 未知のオプションはエラーとして終了コード 255 で終わる（本家は yargs の strict モード）
+- 未知のオプションはエラーとして終了コード 1 で終わる（本家 yargs の strict モード。§8.6 実測で確定）
 - `--tests-only` の判定: 本家はコメントと文字列リテラルを除去した上で、独立した `test(` 呼び出しがあるかを見る（`bruno-cli/src/utils/request.js` の `hasExecutableTestInScript`）。実装は `test(` の単純な含有判定で代用している
 - タグ判定: 実効タグはリクエスト自身のタグ＋祖先フォルダのタグ（フォルダの `meta.tags`）。include は OR 条件、exclude は1つでも当たれば除外（`bruno-common/src/tags/index.ts` の `isRequestTagsIncluded`）
 
@@ -211,7 +212,7 @@ item = {
 | 0 | 全て成功 | ○ |
 | 1 | `ERROR_FAILED_COLLECTION` — assert / test / リクエストのいずれかが失敗 | ○ |
 | 2 | `ERROR_MISSING_OUTPUT_DIR` — レポート出力先ディレクトリが存在しない | ○ |
-| 3 | `ERROR_INFINITE_LOOP` — JS のジャンプループ検出 | JS 未対応のため不使用 |
+| 3 | `ERROR_INFINITE_LOOP` — JS のジャンプループ検出 | ○（setNextRequest のジャンプが 10,000 回を超えた場合） |
 | 4 | `ERROR_NOT_IN_COLLECTION` — コレクションルートでない | ○ |
 | 5 | `ERROR_FILE_NOT_FOUND` — 指定パスが存在しない | ○ |
 | 6 | `ERROR_ENV_NOT_FOUND` — 環境ファイルが存在しない | ○ |
@@ -220,7 +221,8 @@ item = {
 | 9 | `ERROR_INCORRECT_OUTPUT_FORMAT` — `--format` が json/junit/html 以外 | ○ |
 | 10 | `ERROR_INVALID_FILE` — 環境ファイルのパース失敗 | ○ |
 | 11–13 | ワークスペース / グローバル環境が見つからない | グローバル環境未対応のため不使用 |
-| 255 | `ERROR_GENERIC` — その他（引数エラー、レポート書き込み失敗等） | ○ |
+| 255 | `ERROR_GENERIC` — その他（レポート書き込み失敗等） | ○ |
+| 1 | yargs の引数エラー（未知オプション、値不足、未知コマンド、コマンド無し）も本家では終了コード 1（§8.6 実測）。`ERROR_FAILED_COLLECTION` と同じ値のため区別はつかない | ○ |
 
 ## 6. リクエスト準備と実行
 
@@ -228,13 +230,13 @@ item = {
 
 ### 6.1 実行フロー
 
-1件ごとに、継承マージ（§2.3）→ 補間（§4.2）→ 送信 → `vars:post-response` 評価（§7.3）→ assert 評価（§7.1）→ 結果記録、の順で処理する。本家はこの前後に JS スクリプト実行が入る（§7.4）。送信に失敗したリクエストは error として記録し、実行は後続へ継続する（`--bail` 時を除く）。
+1件ごとに、継承マージ（§2.3）→ pre-request スクリプト（§7.4）→ 補間（§4.2）→ 認証（§6.4）→ 送信 → `vars:post-response` 評価（§7.3）→ post-response スクリプト → assert 評価（§7.1）→ tests スクリプト → 結果記録、の順で処理する（本家 run-single-request.js の順序）。送信に失敗したリクエストは error として記録し、実行は後続へ継続する（`--bail` 時を除く）。
 
 ### 6.2 URL 構築
 
-- URL を補間した後、本家はスキームが無ければ `http://` を補う。実装注記: v1 はスキーム無しの URL を `Invalid URL` エラーにする（コード読みで確認）
-- パスパラメータ（type=path）: 本家はパスセグメント単位で置換し、値が空または未設定のパラメータは `:名前` のまま残す。OData 形式（`Entity('key')` 等）のセグメント内置換にも対応する。実装は URL 文字列全体への単純置換で、空値でも置換する
-- クエリパラメータ: 実装は params の type=query を URL に付加する（`query {}` ブロック分を含む。本家との差異は §9.1）。apikey 認証が queryparams 配置の場合もここに加わる（本家は `searchParams.set` で同名を置換、実装は追加する）
+- URL を補間した後、本家はスキームが無ければ `http://` を補う。実装も補完する（§9.5）
+- パスパラメータ（type=path）: 本家はパスセグメント単位で置換し、値が空または未設定のパラメータは `:名前` のまま残す。OData 形式（`Entity('key')` 等）のセグメント内置換にも対応する。実装も `interpolate-vars.js` の置換規則を移植した（セグメント単位置換、空値・未設定・disabled は `:名前` を残す、OData セグメント内置換）
+- クエリパラメータ: 実装は params の type=query を URL に付加する（`query {}` ブロック分を含む。本家との差異は §9.1）。apikey 認証が queryparams 配置の場合は `searchParams.set` 相当で同名を置換する
 
 ### 6.3 ヘッダ
 
@@ -244,13 +246,18 @@ item = {
 
 根拠: `prepare-request.js` の認証構築。認証値も補間対象。
 
-| mode | 本家の処理 | v1 実装 |
+| mode | 本家の処理 | 実装 |
 |---|---|---|
 | `basic` | `Authorization: Basic base64(username:password)` | 実装 |
 | `bearer` | `Authorization: Bearer {token}` | 実装 |
 | `apikey` | placement=header ならその名前のヘッダ、queryparams なら URL クエリ（§6.2） | 実装 |
-| `digest` | 401 チャレンジへの応答として資格情報を送る | note を出して無認証で送信 |
-| `ntlm` / `awsv4` / `oauth1` / `oauth2` / `wsse` / `akamai-edgegrid` | 各種 config を構築し `bruno-requests` 側で処理 | 同上（未対応） |
+| `digest` | 401 チャレンジへの応答として資格情報を送る | note を出して無認証で送信（未実装） |
+| `awsv4` | SigV4 署名 | note を出して無認証で送信（未実装） |
+| `ntlm` | 401 + `WWW-Authenticate: NTLM` への Type1→Type2→Type3 ハンドシェイク（同一接続） | 実装。MIC は統合側でトランスクリプト（Type1‖Type2‖Type3・MIC ゼロ）に対する HMAC-MD5(session base key) として計算し、Version ネゴシエーション時のオフセット 72 に書く。キー交換（EncryptedRandomSessionKey）は行わないため、その場合のセッションキーは session base key そのものになる。接続再利用は reqwest のプール経由（keep-alive 前提） |
+| `oauth1` | `bruno-requests` の applyOAuth1ToRequest で署名。placement は header（既定）/ query / body | 実装（auth_ext::oauth1）。query は `searchParams.set` 相当、body はフォームへ oauth パラメータを set し、非フォーム時は Content-Type を form-urlencoded に切り替える |
+| `oauth2` | client_credentials / password グラントでトークンを取得し配置（token_placement: header（既定）/ url、token_header_prefix、token_query_key）。トークンは tokenStore にキャッシュされ同一 run 内で再利用 | 実装（auth_ext::oauth2）。キャッシュキーは credentials_id + トークン URL + client_id + grant_type + username で、失効（expires_in 経過）まで再利用。取得失敗はリクエストエラー。authorization_code の対話ステップと auto_refresh は未実装（code / refresh_token が .bru に直接書かれている場合は交換・更新リクエストとして処理する） |
+| `wsse` | `X-WSSE: UsernameToken ...` ヘッダを構築 | 実装（auth_ext::wsse） |
+| `akamai-edgegrid` | 最終的な method/url/headers/body で EG1-HMAC-SHA256 署名 | 実装（auth_ext::edgegrid） |
 
 - `inherit` の解決は §2.3 のとおり（最も近い祖先の認証を使う）
 
@@ -260,12 +267,12 @@ item = {
 
 | mode | 送信内容 | 既定 Content-Type |
 |---|---|---|
-| `json` | 補間後のテキスト。本家はコメント除去（decomment）してから送り、空の場合はボディなし扱いで Content-Type も付けない | `application/json` |
+| `json` | 補間後のテキスト。本家はコメント除去（decomment）してから送り、空の場合はボディなし扱いで Content-Type も付けない | `application/json`（実装も decomment し、空またはコメントのみの場合はボディ・Content-Type とも送らない） |
 | `text` / `xml` / `sparql` | 補間後のテキスト | `text/plain` / `application/xml` / `application/sparql-query` |
 | `formUrlEncoded` | enabled なペアのみを urlencoded 形式で。値は文字列として扱われる（§9.3 の 5） | `application/x-www-form-urlencoded` |
 | `multipartForm` | enabled なペアのみ。`@file(...)` はファイルパート（相対パスはコレクションルート基準）、`@contentType(...)` 注記がパートの Content-Type になる | `multipart/form-data`（境界付きの値は HTTP ライブラリが付加） |
 | `file` | selected なエントリのファイル内容 | エントリの `@contentType(...)`、無ければ `application/octet-stream` |
-| `graphql` | `{query, variables}` の JSON。variables は補間後に JSON として解釈される | `application/json` |
+| `graphql` | `{query, variables}` の JSON。variables は decomment のうえ補間後に JSON として解釈される（実装も同じ） | `application/json` |
 | `none` | ボディなし。本家は `content-type: null` を明示して HTTP ライブラリの既定付加を抑止する | — |
 
 - レポート上の `request.data`: json はパースした値（パースできない場合は文字列）、フォームは urlencoded 文字列、その他テキスト系は文字列になる
@@ -274,9 +281,9 @@ item = {
 
 - `settings.timeout`: 0 または欠落で無制限。`inherit` は既定（無制限）に帰着する。実装は正の値のみを適用する
 - `settings.followRedirects`: 既定 true。`settings.maxRedirects`: 既定 5（`bruno-common` の `DEFAULT_MAX_REDIRECTS`）
-- `settings.encodeUrl`: 本家は真の場合に URL をエンコードする。実装はパースのみで未適用
+- `settings.encodeUrl`: 本家は真の場合に URL をエンコードする。実装も適用する（§9.5）
 - `--cacert`: 本家はファイルが存在しない場合は警告して続行し、`--insecure` 同時指定時は cacert を無視する旨を表示する。実装は読み込み失敗時に warning を出して続行する
-- プロキシ（`bruno.json` の `proxy`、システムプロキシ）と Cookie の自動保存は v1 未対応（`--noproxy` / `--disable-cookies` は受理のみ）
+- プロキシ（`bruno.json` の `proxy`、システムプロキシ）と Cookie の自動保存は実装済み（§9.5）
 
 ### 6.7 レスポンスとエラー
 
@@ -307,10 +314,17 @@ item = {
 - 値は §7.2 と同じ評価器で評価され、型付きのままランタイム変数として後続リクエストに引き継がれる（§4.2 の優先順位 1）
 - 評価できない式のエントリは無視される。本家 CLI でも評価エラーは実行結果に表面化しない
 
-### 7.4 JS の壁（v1 の範囲）
+### 7.4 JS スクリプト実行
 
-- `script:pre-request` / `script:post-response` / `tests` を自前で持つリクエストは実行しない。継承スクリプトについては note のみ出して実行する（いずれも §9.2 の 4）
-- `bru.*` API、`bru.runRequest` によるジャンプ、`bru.runner.stopExecution` は未対応（本家の終了コード 3 はこのジャンプループ検出用）
+根拠: `bruno-cli/src/runner/run-single-request.js`、`bruno-js`、実装 `src/jsrt.rs`（QuickJS）＋ `src/runner.rs` の配線。
+
+- 継承スクリプトの連結は mergeScripts 準拠: pre-request は collection → folder（外→内）→ request の順。post-response と tests は `bruno.json` の `scripts.flow` が `sequential` のとき同順、既定の `sandwich` のとき request → folder（内→外）→ collection の順。各セグメントは独立した async クロージャで実行される（本家の wrapAndJoinScripts と同じく、トップレベル `return` はそのセグメントだけを終える）
+- pre-request: 補間前の準備済みリクエストに対して実行する。スコープ変更（`bru.setVar` 等）は後続の補間と後続リクエストに反映され、`req.setUrl/setMethod/setHeader/setBody` 等の書き換えは送信内容に反映される。`bru.runner.skipRequest()` はそのリクエストを skipped（statusText `request skipped via pre-request script`）にする。スクリプトのエラーはリクエストエラーとして早期リターンする（本家準拠）
+- post-response: レスポンス確定後、`vars:post-response` の次に実行する。エラー時は `Post-Response Script Error` という失敗テストを postResponseTestResults に合成して続行する（本家準拠）
+- tests: assert の後に実行する。`test()` の結果は testResults に入る。エラー時は `Test Script Error` の失敗テストを合成する。pre-request スクリプト内の `test()` は preRequestTestResults に入る
+- `bru.runner.setNextRequest(名前)`: 次に実行するリクエストを名前で指定する（本家 run.js のループ準拠: 見つからなければエラーを表示して次へ進む、`null` で実行終了、ジャンプ 10,000 回超で終了コード 3）。`bru.runner.stopExecution()`: そのリクエストの完了後に残りを skipped（skipReason `stopExecution`）にして終了する
+- スクリプトの `console.log` 等は標準出力に出る。`bru.setEnvVar` 等の環境変数変更も run 内で持続する
+- 未対応: `bru.sendRequest`（jsrt が明示エラーを投げる）、グローバル環境変数（`bru.getGlobalEnvVar` は undefined を返す）、`@` ローカル変数のスコープ制限（§8.6 実測: 本家 CLI では vars:post-response の `@` 変数も通常のランタイム変数として後続へ引き継がれるため、実装も引き継ぐ）
 
 ## 8. レポーターと出力
 
@@ -329,14 +343,14 @@ item = {
 
 - 構造は `{summary, results}` で、インデント2で書き出す
 - `summary` は `getRunnerSummary` の18フィールド: totalRequests / passedRequests / failedRequests / errorRequests / skippedRequests / skippedByBail / totalAssertions / passedAssertions / failedAssertions / totalTests / passedTests / failedTests / totalPreRequestTests / passedPreRequestTests / failedPreRequestTests / totalPostResponseTests / passedPostResponseTests / failedPostResponseTests。集計規則は「assert か test が1つでも失敗したリクエストは failed、失敗がなく status が error のリクエストは error、それ以外は passed、skipped は別枠」。v1.16.0 パッケージ同梱版との集計差異は §9.2 の 3
-- `results[]` のエントリ: `test {filename}`、`request {method, url, headers, data}`、`response {status, statusText, httpVersion, headers, data, url, responseTime, duration, size}`、`error`、`status`（pass / error / skipped）、`assertionResults[] {uid, lhsExpr, rhsExpr, rhsOperand, operator, status, error?}`、`testResults` / `preRequestTestResults` / `postResponseTestResults`（v1 では常に空）、`runDuration`、`suitename`、`name`、`path`
+- `results[]` のエントリ: `test {filename}`、`request {method, url, headers, data}`、`response {status, statusText, httpVersion, headers, data, url, responseTime, duration, size}`、`error`、`status`（pass / error / skipped）、`assertionResults[] {uid, lhsExpr, rhsExpr, rhsOperand, operator, status, error?}`、`testResults` / `preRequestTestResults` / `postResponseTestResults`（`{description, status, error}` の配列。JS の test() 結果が入る）、`runDuration`、`suitename`、`name`、`path`。`bru.runner.setNextRequest` が呼ばれた場合は `nextRequestName` も入る
 - skipped なエントリは response が縮小形（status は文字列 `'skipped'`、data は null、responseTime は 0）になり、`skipped` と `skipReason` を持つ
 - `uid` は本家では nanoid。実装も21文字の同形式の文字列を生成する（値そのものは一致しない）
 
 ### 8.3 JUnit レポート
 
 - 構造は `testsuites > testsuite`（リクエスト毎）。testsuite の属性は name / file / errors / failures / skipped / tests / timestamp / hostname / time
-- assert 毎に testcase を作り、name は `{lhsExpr} {rhsExpr}`、time は runDuration をその suite のテスト件数で割った値。fail の場合は `failure` 要素にエラー文が入る。JS の test 結果も本家では testcase になる（v1 では常に対象なし）
+- assert 毎に testcase を作り、name は `{lhsExpr} {rhsExpr}`、time は runDuration をその suite のテスト件数で割った値。fail の場合は `failure` 要素にエラー文が入る。JS の test 結果（pre-request / tests / post-response）も testcase になり、name は description、テスト件数は4種の合計（junit.js 準拠）
 - エラーのリクエストは tests=1 として、`Test suite has no errors` という testcase に `error` 要素が入る
 - skipped のリクエストは `skipped` 要素を持ち、bail による場合はメッセージが `Request skipped due to bail` になる
 
@@ -348,14 +362,14 @@ item = {
 
 レポートの出力先ディレクトリが存在しない場合は終了コード 2 で終了する。書き込みに成功すると `Wrote {format} results to {path}` を表示する。
 
-### 8.6 未確認事項
+### 8.6 確定事項（2026-12-04 実測）
 
-以下は ref-bruno のコードと実装の突き合わせだけでは確定できなかったもの:
+npm 公開の `@usebruno/cli@1.16.0` を実機で動かして確定したもの。npm 同梱版は ref-bruno の v1.16.0 ソースより古い世代のコードを含む（§9.6 の 13）ため、食い違う場合は ref-bruno ソースを正とした:
 
-- JUnit 出力のバイト単位の一致（XML の整形・属性順）。§9 の実機突き合わせ対象は JSON レポートまで
-- コンソール出力の色付け条件（本家 chalk の TTY 判定）と、行単位の完全な一致
-- 本家 yargs の引数エラー（未知オプション、値の不足）時の終了コード。実装は 255
-- `vars` の `@` ローカル変数について、本家での有効範囲（同一リクエスト内のみか、後続リクエストへの引き継ぎ可否）
+- **JUnit**: 同一フィクスチャ（@ローカル変数フィクスチャ）で実出力して diff した。構造（testsuites/testsuite/testcase、fail 時の failure 要素、エラー時の error testcase）は一致。バイト単位では一致しない: npm 版は XML 宣言が `<?xml version="1.0"?>`（encoding なし）、testsuite に `file` 属性がなく、classname がリクエストパスではなく URL になる。ref-bruno の junit.js は `file` 属性を持ち classname はパスであり、bru-rs は ref 準拠（§9.6 の 15）
+- **yargs 引数エラー**: 未知オプション・値不足（`--env` のみ）・未知コマンド・引数なし、すべて終了コード **1**（実測）。bru-rs も 1 に合わせた
+- **`@` ローカル変数**: 2リクエスト連鎖フィクスチャ（A の `vars:post-response` で `@localTok` と通常変数を設定し、B が両方をヘッダで使う）を本家で実行したところ、`@localTok` も通常変数と**同じく後続リクエストへ引き継がれた**（B のヘッダに値が入った）。本家 CLI の VarsRuntime は local フラグを見ていないためで、bru-rs も同じく引き継ぐ
+- **chalk 色付け**: pty 下（`script -qec`）で本家を実行しても、この環境では ANSI 色コードは一切出なかった（TERM 未設定のため chalk が無色判定）。bru-rs は常時無色なので、この環境では一致する。色が出る端末では本家だけが色付けする差が残る（§9.6 の 16）
 
 ## 9. 既知の差異（本家 v1.16.0 実機突き合わせ、2026-12-04）
 
@@ -369,7 +383,7 @@ item = {
 ### 9.2 形式・集計の差異（実測で確定）
 
 3. **JSON レポートの summary 集計。** bru-rs は bruno-common の `getRunnerSummary` 準拠（§1 の指定どおり）で、assert 失敗を `failedRequests` に計上し 18 フィールドを出す。v1.16.0 CLI 自身の `printRunSummary` は、assert/test を持つリクエストは assert が失敗しても `passedRequests` に数え（failed になるのは「エラーかつ assert/test なし」の場合のみ）、9 フィールドのみを出す。終了コードは両者とも失敗時 1 で一致。result エントリは bru-rs が追加フィールド（`name` / `path` / `status` / `runDuration`、response の `duration` / `size` / `httpVersion` / `url`、request の `data`）を持つが、本家にある核フィールド（`summary` / `results`、request の method/url/headers、response の status/statusText/headers/data/responseTime、`assertionResults` のキー一式、error、test.filename、suitename、testResults）は同一。
-4. **JavaScript の扱い。** 本家は script/tests を実行する。bru-rs v1 は自前の `script:pre-request` / `script:post-response` / `tests` を持つリクエストを実行せず、stderr に `[bru-rs] note: ... JavaScript is not supported in v1` と明示して集計から除外する。継承（collection/folder）スクリプトについては note のみ出し、リクエストは実行する。
+4. **JavaScript の扱い。** 旧 v1 では自前の script/tests を持つリクエストを実行しなかったが、最終統合で QuickJS ランタイム（`src/jsrt.rs`）を配線し、本家どおり実行する（§7.4）。npm 公開版 v1.16.0 との比較では、同梱 bruno-js が古く `bru.runner` が未定義（setNextRequest / stopExecution が例外になる）、tests の実行で `test is not defined` になる等の差が実測されたが、いずれも ref-bruno 側の挙動（runner API あり）が正であり bru-rs は ref に合わせた（§9.6 の 13）。
 
 ### 9.3 一致を確認したもの
 
@@ -393,3 +407,14 @@ item = {
 ### 9.4 突き合わせで見つけて直した実装側の不具合
 
 7. **辞書ブロックの誤判定。** パーサが `body:` 前缀のブロックを一律テキストブロックとして扱い、`body:form-urlencoded` / `body:multipart-form`（辞書ブロック）のペアが読めず、フォームボディが空で送信されていた。テキストブロックを文法どおりの列挙（body, body:json, body:text, body:xml, body:sparql, body:graphql, body:graphql:vars 等）に修正した。
+
+### 9.6 最終統合（2026-12-04、JS 配線・認証配線・残件）
+
+突き合わせ条件: `tests/fixtures/final-collection`（スクリプト付きコレクション: pre での変数設定＋URL/ヘッダ書き換え、post の test()、setNextRequest の分岐、stopExecution、OAuth2（モックトークンサーバー＋echo）、WSSE/OAuth1/EdgeGrid のヘッダ、秘密変数、デフォルト環境、decomment JSON、空値パスパラメータ、apikey set）を bru-rs で実行し、全リクエスト成功・終了コード 0・OAuth2 トークン取得が run 内で1回のみ、を確認した（統合テスト `final_collection_scripts_auth_and_runner_control` 他）。NTLM は簡易 NTLM サーバー（Type2 を返すスクラッチ実装）で Type1→Type2→Type3 の完了と MIC が非ゼロで書かれることを実測した。skipRequest は専用フィクスチャで本家形状（statusText・preRequestTestResults の保持）どおりの skipped 結果になることを確認した。本家 npm 版との比較は下記 13 の制約のため部分実施。
+
+13. **npm 公開版 v1.16.0 は ref-bruno の v1.16.0 ソースより古い。** 実測で確認した差: (a) 同梱 `@usebruno/lang` 0.12.0 の文法が `auth:wsse` / `auth:oauth1` / `auth:akamai-edgegrid` / `auth:apikey` / `params:path` ブロックを受理できず、該当ファイルを含むコレクション実行がパースエラーで異常終了する。(b) 同梱 bruno-js には `bru.runner` がなく setNextRequest / stopExecution が例外になる。(c) OAuth2 のトークン取得が発動せず（モックサーバーへのアクセス 0 回）Authorization ヘッダが付かない。(d) 結果 JSON の形が古い（`runtime` フィールドを持ち `status` / `name` / `path` がない、summary は 9 フィールド）。(e) `--reporter-json` 等のオプション自体がない。したがって JS・認証まわりの正は §9.5 の Cookie と同様に ref-bruno ソースとし、npm 版とは意図的に異なる。
+14. **秘密変数の補間。** npm 版では `{{secretName}}` が文字列 `null` に解決される（実測: パスが `/echo/nullx` になった）。ref-bruno の `envToJson.js` は値 `''` を返すため、bru-rs は `''` に解決する（パスは `/echo/x`）。ref を正とした意図的差異。
+15. **JUnit のバイト差。** §8.6 のとおり。bru-rs は ref-bruno の junit.js の形式（`file` 属性、classname はパス、XML 宣言に encoding 付き）を実装する。属性順と改行は xmlbuilder の整形に完全には一致しない。
+16. **コンソール出力の色付け。** bru-rs は色コードを一切出さない。本家は chalk で、色対応端末では色付けする（この環境の pty 実測では無色だった）。記号（✓/✕）と文面は一致させるが、色は再現しない。
+17. **残る未実装・制約。** (a) digest / awsv4 認証は note を出して無認証で送る。(b) OAuth2 の authorization_code 対話ステップ（ブラウザ認可）と自動リフレッシュは未実装。(c) NTLM は reqwest のコネクションプールでの再利用が前提で、サーバーが接続を切る場合はハンドシェイクが成立しないことがある。キー交換を行うサーバー構成では MIC のセッションキーが本家（axios-ntlm）と異なる可能性がある。(d) JS のグローバル環境変数と `bru.sendRequest` は未対応（後者は明示エラー）。(e) HTML レポーターは未実装（§8.4）。
+18. **`bru import` / `bru docs` は未実装。** 本家 import は `@usebruno/converters`（OpenAPI/WSDL/Postman 変換）、docs generate は同 converters の `brunoToOpenCollection` と bruno-common の `generateApiDocsHtml` に依存する大規模機能のため、bru-rs では「未実装を明示するメッセージ＋終了コード 255」とした。再現条件: converters 相当の変換器を実装すること。

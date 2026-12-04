@@ -1,0 +1,19 @@
+meta {
+  name: Next Source
+  type: http
+  seq: 3
+}
+
+get {
+  url: {{baseUrl}}/echo
+  body: none
+  auth: none
+}
+
+script:pre-request {
+  bru.runner.setNextRequest("Next Target");
+}
+
+assert {
+  res.status: eq 200
+}

@@ -1,0 +1,24 @@
+meta {
+  name: WSSE
+  type: http
+  seq: 8
+}
+
+get {
+  url: {{baseUrl}}/echo
+  body: none
+  auth: wsse
+}
+
+auth:wsse {
+  username: alice
+  password: secretpw
+}
+
+assert {
+  res.status: eq 200
+  res.body.headers.x-wsse: contains Username="alice"
+  res.body.headers.x-wsse: contains PasswordDigest=
+  res.body.headers.x-wsse: contains Nonce=
+  res.body.headers.x-wsse: contains Created=
+}

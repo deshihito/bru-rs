@@ -1,0 +1,20 @@
+meta {
+  name: Path Param
+  type: http
+  seq: 14
+}
+
+get {
+  url: {{baseUrl}}/echo/:pid/x
+  body: none
+  auth: none
+}
+
+params:path {
+  pid: 42
+}
+
+assert {
+  res.status: eq 200
+  res.body.path: eq /echo/42/x
+}

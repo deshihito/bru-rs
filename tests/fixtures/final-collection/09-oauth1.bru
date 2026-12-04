@@ -1,0 +1,25 @@
+meta {
+  name: OAuth1
+  type: http
+  seq: 9
+}
+
+get {
+  url: {{baseUrl}}/echo
+  body: none
+  auth: oauth1
+}
+
+auth:oauth1 {
+  consumer_key: ck
+  consumer_secret: cs
+  access_token: at
+  token_secret: ts
+}
+
+assert {
+  res.status: eq 200
+  res.body.headers.authorization: contains oauth_consumer_key="ck"
+  res.body.headers.authorization: contains oauth_signature=
+  res.body.headers.authorization: contains oauth_token="at"
+}

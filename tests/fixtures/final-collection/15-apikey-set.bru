@@ -1,0 +1,22 @@
+meta {
+  name: ApiKey Set
+  type: http
+  seq: 15
+}
+
+get {
+  url: {{baseUrl}}/echo?k=old
+  body: none
+  auth: apikey
+}
+
+auth:apikey {
+  key: k
+  value: new
+  placement: queryparams
+}
+
+assert {
+  res.status: eq 200
+  res.body.query.k: eq new
+}

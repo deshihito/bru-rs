@@ -19,6 +19,8 @@ from urllib.parse import parse_qs, urlparse
 BEARER = "Bearer secret-token-123"
 BASIC = "Basic " + base64.b64encode(b"alice:wonderland").decode()
 
+OAUTH_TOKEN_HITS = {"count": 0}
+
 
 class Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
@@ -55,6 +57,17 @@ class Handler(BaseHTTPRequestHandler):
             return
         if path == "/token":
             self._send_json(200, {"token": "chained-value-123", "user": {"id": 7}})
+            return
+        if path == "/oauth/token":
+            OAUTH_TOKEN_HITS["count"] += 1
+            self._send_json(200, {
+                "access_token": "tok-abc",
+                "token_type": "Bearer",
+                "expires_in": 3600,
+            })
+            return
+        if path == "/oauth/hits":
+            self._send_json(200, {"hits": OAUTH_TOKEN_HITS["count"]})
             return
         if path == "/set-cookie":
             data = json.dumps({"ok": True}).encode()

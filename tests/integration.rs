@@ -188,19 +188,14 @@ fn full_collection_matches_original_v1_16_0() {
     // The original exits 1 on this collection (assertion failures present).
     assert_eq!(out.status, Some(1), "stdout:\n{}", out.stdout);
 
-    // The JS request is excluded from the run and reported explicitly.
-    assert!(
-        out.stderr.contains("JavaScript is not supported in v1"),
-        "stderr:\n{}",
-        out.stderr
-    );
-    assert!(out.stderr.contains("With Script"), "stderr:\n{}", out.stderr);
-
     let report = out.report.expect("JSON report was written");
     let summary = &report["summary"];
-    // 9 fixture requests minus the excluded JS one.
-    assert_eq!(summary["totalRequests"], 8);
+    // All 9 fixture requests run, including the one with JS.
+    assert_eq!(summary["totalRequests"], 9);
     assert_eq!(summary["totalAssertions"], 22);
+    // The scripted request's test() runs and passes.
+    assert_eq!(summary["totalTests"], 1);
+    assert_eq!(summary["passedTests"], 1);
     // Original: 3 failed assertions; bru-rs: 2. The difference is the
     // `query {}` block param, which the original v1.16.0 silently drops
     // (SPEC §9.1) but bru-rs applies.
@@ -216,6 +211,7 @@ fn full_collection_matches_original_v1_16_0() {
         ("07-assert-fail.bru", 1), // res.status eq 201, fails in both
         ("08-chain-source.bru", 0),
         ("09-chain-consumer.bru", 0), // vars:post-response chaining works
+        ("10-with-script.bru", 0),   // JS pre-request + tests execute
     ]
     .into_iter()
     .collect();
@@ -223,10 +219,15 @@ fn full_collection_matches_original_v1_16_0() {
     for (file, count) in expected {
         assert_eq!(failed.get(file), Some(&count), "failed asserts for {file}");
     }
-    assert!(
-        !failed.contains_key("10-with-script.bru"),
-        "JS request must not appear in the results"
-    );
+    // The JS request's test() result is in the report's testResults.
+    let scripted = report["results"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["test"]["filename"] == "10-with-script.bru")
+        .expect("scripted request in results");
+    assert_eq!(scripted["testResults"][0]["description"], "status is 200");
+    assert_eq!(scripted["testResults"][0]["status"], "pass");
 }
 
 #[test]
@@ -533,4 +534,149 @@ fn not_in_collection_exits_4() {
     assert_eq!(out.status.code(), Some(4));
     let mut stderr = String::new();
     let _ = out.stderr.as_slice().read_to_string(&mut stderr);
+}
+
+/// Stage the final-integration fixture collection (scripts, auth,
+/// secret vars, path params, decomment, runner control flow).
+fn stage_final_collection(tag: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!("bru-rs-it-{}-{tag}", std::process::id()));
+    if dir.exists() {
+        fs::remove_dir_all(&dir).unwrap();
+    }
+    copy_dir(&fixtures_dir().join("final-collection"), &dir);
+    dir
+}
+
+fn oauth_token_hits() -> i64 {
+    use std::io::{Read, Write};
+    let mut stream = std::net::TcpStream::connect(("127.0.0.1", PORT)).unwrap();
+    write!(stream, "GET /oauth/hits HTTP/1.0\r\nHost: 127.0.0.1\r\n\r\n").unwrap();
+    let mut raw = String::new();
+    stream.read_to_string(&mut raw).unwrap();
+    let body = raw.split("\r\n\r\n").nth(1).unwrap_or("");
+    serde_json::from_str::<serde_json::Value>(body).unwrap()["hits"]
+        .as_i64()
+        .unwrap()
+}
+
+#[test]
+fn final_collection_scripts_auth_and_runner_control() {
+    ensure_server();
+    let hits_before = oauth_token_hits();
+    let dir = stage_final_collection("final");
+    let out = run_bru(
+        &dir,
+        &["run", "--env", "local", "-o", "report.json", "-f", "json"],
+    );
+    assert_eq!(
+        out.status,
+        Some(0),
+        "stdout:\n{}\nstderr:\n{}",
+        out.stdout, out.stderr
+    );
+    let report = out.report.expect("JSON report was written");
+    let results = report["results"].as_array().unwrap();
+    let names: Vec<&str> = results
+        .iter()
+        .map(|r| r["name"].as_str().unwrap())
+        .collect();
+    // setNextRequest jumps from Next Source (seq 3) to Next Target
+    // (seq 5): "Skipped By Next" never appears. stopExecution at
+    // Stop Source leaves "Never Runs" as a skipped result.
+    assert!(
+        !names.contains(&"Skipped By Next"),
+        "names: {names:?}"
+    );
+    let pos = |n: &str| names.iter().position(|x| *x == n).unwrap();
+    assert!(pos("Next Target") == pos("Next Source") + 1, "names: {names:?}");
+    let never = &results[pos("Never Runs")];
+    assert_eq!(never["status"], "skipped");
+    assert_eq!(never["skipReason"], "stopExecution");
+
+    // No failed assertions anywhere in this collection.
+    let failed = failed_asserts_by_file(&report);
+    for (file, count) in &failed {
+        assert_eq!(count, &0, "failed asserts in {file}");
+    }
+
+    // Scripted request: 2 tests + 1 post-response test, all passing.
+    let summary = &report["summary"];
+    assert_eq!(summary["totalTests"], 2);
+    assert_eq!(summary["passedTests"], 2);
+    assert_eq!(summary["totalPostResponseTests"], 1);
+    assert_eq!(summary["passedPostResponseTests"], 1);
+
+    // OAuth2 token was fetched once and reused for both requests.
+    assert_eq!(oauth_token_hits() - hits_before, 1);
+}
+
+#[test]
+fn default_environment_fallback_and_secret_vars() {
+    ensure_server();
+    let dir = stage_final_collection("defaultenv");
+    // No --env / --env-file: bruno.json presets.defaultEnvironment
+    // must load environments/local.bru (baseUrl + vars:secret).
+    let out = run_bru(
+        &dir,
+        &["run", "11-secret.bru", "-o", "report.json", "-f", "json"],
+    );
+    assert_eq!(
+        out.status,
+        Some(0),
+        "stdout:\n{}\nstderr:\n{}",
+        out.stdout, out.stderr
+    );
+    assert!(
+        out.stdout.contains("Using default environment: local"),
+        "stdout:\n{}",
+        out.stdout
+    );
+    let report = out.report.expect("JSON report was written");
+    let failed = failed_asserts_by_file(&report);
+    assert_eq!(failed.get("11-secret.bru"), Some(&0));
+}
+
+#[test]
+fn junit_report_includes_js_test_cases() {
+    ensure_server();
+    let dir = stage_final_collection("junit");
+    let out = run_bru(
+        &dir,
+        &[
+            "run",
+            "01-scripted.bru",
+            "--env",
+            "local",
+            "--reporter-junit",
+            "report.xml",
+        ],
+    );
+    assert_eq!(out.status, Some(0), "stdout:\n{}", out.stdout);
+    let xml = fs::read_to_string(dir.join("report.xml")).expect("junit report written");
+    assert!(xml.contains("status is 200"), "xml:\n{xml}");
+    assert!(
+        xml.contains("runtime var was set by pre-request"),
+        "xml:\n{xml}"
+    );
+    assert!(xml.contains("post script sees status"), "xml:\n{xml}");
+    // 4 assertions + 2 tests + 1 post-response test = 7 tests in the suite
+    assert!(xml.contains("tests=\"7\""), "xml:\n{xml}");
+}
+
+#[test]
+fn import_and_docs_are_explicitly_unimplemented() {
+    let dir = stage_final_collection("unimpl");
+    for cmd in ["import", "docs"] {
+        let out = Command::new(env!("CARGO_BIN_EXE_bru"))
+            .args([cmd])
+            .current_dir(&dir)
+            .output()
+            .expect("failed to run bru binary");
+        assert_eq!(out.status.code(), Some(255), "cmd {cmd}");
+        let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+        assert!(
+            stderr.contains("not implemented in bru-rs"),
+            "cmd {cmd} stderr:\n{stderr}"
+        );
+    }
 }

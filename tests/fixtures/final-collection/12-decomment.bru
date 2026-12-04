@@ -1,0 +1,25 @@
+meta {
+  name: Decomment Json
+  type: http
+  seq: 12
+}
+
+post {
+  url: {{baseUrl}}/echo
+  body: json
+  auth: none
+}
+
+body:json {
+  {
+    // leading comment
+    "name": "world", /* inline comment */
+    "n": 42
+  }
+}
+
+assert {
+  res.status: eq 200
+  res.body.body.name: eq world
+  res.body.body.n: eq 42
+}

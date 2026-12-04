@@ -368,12 +368,27 @@ pub fn pairs_to_map(pairs: &[Pair]) -> BTreeMap<String, String> {
 }
 
 /// Auth configuration extracted from `auth:*` blocks plus the mode.
+/// One entry of an `auth:oauth2:additional_params:access_token_req:*`
+/// block (the token-request scope; auth_req / refresh_token_req entries
+/// are parsed but unused by the CLI token fetch).
+#[derive(Debug, Clone, Default)]
+pub struct OAuth2AdditionalParam {
+    /// "headers" | "queryparams" | "body"
+    pub send_in: String,
+    pub name: String,
+    pub value: String,
+    pub enabled: bool,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct AuthConfig {
     pub mode: String, // none | basic | bearer | apikey | digest | ...
     pub basic: Option<(String, String)>,
     pub bearer_token: Option<String>,
     pub apikey: Option<(String, String, String)>, // key, value, placement
+    pub ntlm: Option<(String, String, String)>,   // username, password, domain
+    pub wsse: Option<(String, String)>,          // username, password
+    pub oauth2_additional_params: Vec<OAuth2AdditionalParam>,
     pub raw: BTreeMap<String, BTreeMap<String, String>>,
 }
 
@@ -393,7 +408,23 @@ fn extract_auth(parsed: &ParsedFile, mode: Option<String>) -> AuthConfig {
         let Some(kind) = name.strip_prefix("auth:") else {
             continue;
         };
-        if kind.starts_with("oauth2:additional_params") {
+        if let Some(rest) = kind.strip_prefix("oauth2:additional_params:") {
+            // rest = "<scope>:<placement>", scope is auth_req |
+            // access_token_req | refresh_token_req. Only the
+            // access_token_req entries feed the token fetch.
+            let mut parts = rest.split(':');
+            let scope = parts.next().unwrap_or("");
+            let placement = parts.next().unwrap_or("");
+            if scope == "access_token_req" {
+                for p in pairs {
+                    auth.oauth2_additional_params.push(OAuth2AdditionalParam {
+                        send_in: placement.to_string(),
+                        name: p.name.clone(),
+                        value: p.value_str().to_string(),
+                        enabled: p.enabled,
+                    });
+                }
+            }
             continue;
         }
         let map = pairs_to_map(pairs);
@@ -401,6 +432,19 @@ fn extract_auth(parsed: &ParsedFile, mode: Option<String>) -> AuthConfig {
             "basic" | "digest" | "ntlm" | "wsse" => {
                 if kind == "basic" {
                     auth.basic = Some((
+                        map.get("username").cloned().unwrap_or_default(),
+                        map.get("password").cloned().unwrap_or_default(),
+                    ));
+                }
+                if kind == "ntlm" {
+                    auth.ntlm = Some((
+                        map.get("username").cloned().unwrap_or_default(),
+                        map.get("password").cloned().unwrap_or_default(),
+                        map.get("domain").cloned().unwrap_or_default(),
+                    ));
+                }
+                if kind == "wsse" {
+                    auth.wsse = Some((
                         map.get("username").cloned().unwrap_or_default(),
                         map.get("password").cloned().unwrap_or_default(),
                     ));
@@ -716,6 +760,7 @@ pub struct RootData {
     pub headers: Vec<Pair>,
     pub auth: AuthConfig,
     pub vars_req: Vec<Pair>,
+    pub vars_res: Vec<Pair>,
     pub script_req: Option<String>,
     pub script_res: Option<String>,
     pub tests: Option<String>,
@@ -746,6 +791,18 @@ pub fn root_from_parsed(parsed: &ParsedFile) -> RootData {
     if let Some(pairs) = parsed.dict("vars:pre-request") {
         root.vars_req = pairs.clone();
     }
+    if let Some(pairs) = parsed.dict("vars:post-response") {
+        let mut out = Vec::new();
+        for p in pairs {
+            let mut pair = p.clone();
+            if let Some(stripped) = pair.name.strip_prefix('@') {
+                pair.name = stripped.to_string();
+                pair.local = true;
+            }
+            out.push(pair);
+        }
+        root.vars_res = out;
+    }
     root.script_req = parsed.text("script:pre-request").map(|s| s.to_string());
     root.script_res = parsed.text("script:post-response").map(|s| s.to_string());
     root.tests = parsed.text("tests").map(|s| s.to_string());
@@ -768,7 +825,9 @@ pub fn parse_env_file(input: &str) -> Result<(Vec<Pair>, Vec<String>), String> {
                 let inner = &after[bopen + 1..bopen + bclose];
                 for tok in inner.split(',') {
                     let t = tok.trim();
-                    if !t.is_empty() {
+                    // `~name` declares a disabled secret (envToJson.js);
+                    // disabled secrets do not enter the variable map.
+                    if !t.is_empty() && !t.starts_with('~') {
                         secrets.push(t.to_string());
                     }
                 }

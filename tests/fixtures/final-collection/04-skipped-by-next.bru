@@ -1,0 +1,15 @@
+meta {
+  name: Skipped By Next
+  type: http
+  seq: 4
+}
+
+get {
+  url: {{baseUrl}}/echo/should-not-run
+  body: none
+  auth: none
+}
+
+assert {
+  res.status: eq 200
+}

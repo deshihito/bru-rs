@@ -1,0 +1,25 @@
+meta {
+  name: OAuth2 A
+  type: http
+  seq: 6
+}
+
+get {
+  url: {{baseUrl}}/echo
+  body: none
+  auth: oauth2
+}
+
+auth:oauth2 {
+  grant_type: client_credentials
+  access_token_url: {{baseUrl}}/oauth/token
+  client_id: cid
+  client_secret: csecret
+  credentials_placement: body
+  token_header_prefix: Bearer
+}
+
+assert {
+  res.status: eq 200
+  res.body.headers.authorization: eq Bearer tok-abc
+}
