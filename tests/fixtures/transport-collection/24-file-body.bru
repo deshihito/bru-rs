@@ -1,0 +1,21 @@
+meta {
+  name: File Body
+  type: http
+  seq: 24
+}
+
+post {
+  url: {{baseUrl}}/echo
+  body: file
+  auth: none
+}
+
+body:file {
+  file: @file(payload.txt) @contentType(text/plain)
+}
+
+assert {
+  res.status: eq 200
+  res.body.body: eq file-body-payload-123
+  res.body.headers.content-type: eq text/plain
+}

@@ -1,0 +1,16 @@
+meta {
+  name: Redirect Follow
+  type: http
+  seq: 26
+}
+
+get {
+  url: {{baseUrl}}/redirect-to
+  body: none
+  auth: none
+}
+
+assert {
+  res.status: eq 200
+  res.body.path: eq /echo
+}

@@ -1,0 +1,15 @@
+meta {
+  name: Redirect Limit
+  type: http
+  seq: 28
+}
+
+get {
+  url: {{baseUrl}}/chain/3
+  body: none
+  auth: none
+}
+
+settings {
+  maxRedirects: 2
+}

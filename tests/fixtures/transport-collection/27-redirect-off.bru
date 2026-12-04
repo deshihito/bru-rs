@@ -1,0 +1,19 @@
+meta {
+  name: Redirect Off
+  type: http
+  seq: 27
+}
+
+get {
+  url: {{baseUrl}}/redirect-to
+  body: none
+  auth: none
+}
+
+settings {
+  followRedirects: false
+}
+
+assert {
+  res.status: eq 302
+}

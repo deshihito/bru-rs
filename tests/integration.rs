@@ -87,12 +87,71 @@ struct RunOutput {
     report: Option<serde_json::Value>,
 }
 
+const PROXY_PORT: u16 = 18742;
+const TLS_PORT: u16 = 18743;
+
+static PROXY_SERVER: Mutex<Option<Child>> = Mutex::new(None);
+
+fn proxy_up() -> bool {
+    std::net::TcpStream::connect(("127.0.0.1", PROXY_PORT)).is_ok()
+}
+
+fn ensure_proxy_server() {
+    if proxy_up() {
+        return;
+    }
+    let mut guard = PROXY_SERVER.lock().unwrap();
+    if proxy_up() {
+        return;
+    }
+    let child = Command::new("python3")
+        .arg(fixtures_dir().join("proxy_server.py"))
+        .arg(PROXY_PORT.to_string())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("failed to spawn proxy server (python3 required)");
+    *guard = Some(child);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < deadline {
+        if proxy_up() {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    panic!("proxy server did not start on port {PROXY_PORT}");
+}
+
+/// Stage the transport fixture collection (cookies/graphql/file/
+/// multipart/redirect requests) into a fresh temp dir.
+fn stage_transport_collection(tag: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!("bru-rs-it-{}-{tag}", std::process::id()));
+    if dir.exists() {
+        fs::remove_dir_all(&dir).unwrap();
+    }
+    copy_dir(&fixtures_dir().join("transport-collection"), &dir);
+    dir
+}
+
 fn run_bru(cwd: &Path, args: &[&str]) -> RunOutput {
-    let out = Command::new(env!("CARGO_BIN_EXE_bru"))
-        .args(args)
-        .current_dir(cwd)
-        .output()
-        .expect("failed to run bru binary");
+    run_bru_env(cwd, args, &[])
+}
+
+fn run_bru_env(cwd: &Path, args: &[&str], envs: &[(&str, &str)]) -> RunOutput {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_bru"));
+    cmd.args(args).current_dir(cwd);
+    // Deterministic proxy behavior: the ambient environment may carry
+    // egress proxy variables; tests set them explicitly when needed.
+    for var in [
+        "http_proxy", "HTTP_PROXY", "https_proxy", "HTTPS_PROXY", "all_proxy", "ALL_PROXY",
+        "no_proxy", "NO_PROXY",
+    ] {
+        cmd.env_remove(var);
+    }
+    for (k, v) in envs {
+        cmd.env(k, v);
+    }
+    let out = cmd.output().expect("failed to run bru binary");
     let report = fs::read_to_string(cwd.join("report.json"))
         .ok()
         .and_then(|s| serde_json::from_str(&s).ok());
@@ -206,6 +265,260 @@ fn all_passing_run_exits_zero() {
     let out = run_bru(&dir, &["run", "02-post-json.bru", "--env", "local"]);
     assert_eq!(out.status, Some(0), "stdout:\n{}", out.stdout);
     assert!(out.stdout.contains("✓ PASS"), "stdout:\n{}", out.stdout);
+}
+
+#[test]
+fn transport_collection_end_to_end() {
+    // Cookies, GraphQL (http + meta type), file body, multipart file
+    // parts and redirect settings against the echo server. Expected
+    // outcomes were cross-checked with the original CLI (see
+    // docs/SPEC.md transport notes): GraphQL matches @usebruno/cli
+    // v1.16.0 exactly; cookie behavior follows the ref-bruno sources
+    // (the npm-published 1.16.0 predates the cookie implementation).
+    ensure_server();
+    let dir = stage_transport_collection("transport");
+    let out = run_bru(&dir, &["run", "--env", "local", "-o", "report.json", "-f", "json"]);
+    // 28-redirect-limit errors by design (maxRedirects: 2 < 3 hops).
+    assert_eq!(out.status, Some(1), "stdout:\n{}", out.stdout);
+    let report = out.report.expect("JSON report was written");
+    let results = report["results"].as_array().unwrap();
+    assert_eq!(results.len(), 9);
+    let by_file: HashMap<&str, &serde_json::Value> = results
+        .iter()
+        .map(|r| (r["test"]["filename"].as_str().unwrap(), r))
+        .collect();
+    for file in [
+        "20-cookie-set.bru",
+        "21-cookie-echo.bru",
+        "22-graphql.bru",
+        "23-graphql-meta.bru",
+        "24-file-body.bru",
+        "25-multipart.bru",
+        "26-redirect-follow.bru",
+        "27-redirect-off.bru",
+    ] {
+        assert_eq!(by_file[file]["status"], "pass", "{file} must pass");
+    }
+    // maxRedirects exceeded -> request error, as in the original
+    assert_eq!(by_file["28-redirect-limit.bru"]["status"], "error");
+    assert!(by_file["28-redirect-limit.bru"]["error"]
+        .as_str()
+        .map(|e| e.contains("redirect"))
+        .unwrap_or(false));
+    // Cookie round trip: both Set-Cookie values from request 20 are sent
+    // back, in jar order, on request 21.
+    assert_eq!(
+        by_file["21-cookie-echo.bru"]["response"]["data"]["headers"]["cookie"],
+        "session=abc123; pref=dark"
+    );
+    // GraphQL meta-type request without a vars block sends variables: {}
+    assert_eq!(
+        by_file["23-graphql-meta.bru"]["request"]["data"]["variables"],
+        serde_json::json!({})
+    );
+    // All 24 fixture assertions pass (the redirect-limit request has none).
+    assert_eq!(report["summary"]["failedAssertions"], 0);
+    assert_eq!(report["summary"]["totalAssertions"], 24);
+}
+
+#[test]
+fn disable_cookies_flag_stops_cookie_round_trip() {
+    ensure_server();
+    let dir = stage_transport_collection("nocookies");
+    let out = run_bru(
+        &dir,
+        &[
+            "run",
+            "20-cookie-set.bru",
+            "21-cookie-echo.bru",
+            "--env",
+            "local",
+            "--disable-cookies",
+            "-o",
+            "report.json",
+            "-f",
+            "json",
+        ],
+    );
+    // The cookie assertions in 21 now fail because no Cookie header is sent.
+    assert_eq!(out.status, Some(1), "stdout:\n{}", out.stdout);
+    let report = out.report.expect("JSON report was written");
+    let echo = &report["results"][1];
+    assert_eq!(echo["test"]["filename"], "21-cookie-echo.bru");
+    assert!(echo["response"]["data"]["headers"].get("cookie").is_none());
+}
+
+#[test]
+fn env_proxy_and_noproxy_flag() {
+    ensure_server();
+    ensure_proxy_server();
+    let dir = stage_collection("proxy", &[]);
+    let proxy_url = format!("http://127.0.0.1:{PROXY_PORT}");
+    // HTTP_PROXY routes the request through the proxy (it adds X-Proxied).
+    let out = run_bru_env(
+        &dir,
+        &["run", "01-get-echo.bru", "--env", "local", "-o", "report.json", "-f", "json"],
+        &[("HTTP_PROXY", &proxy_url), ("no_proxy", "")],
+    );
+    assert_eq!(out.status, Some(0), "stdout:\n{}", out.stdout);
+    let report = out.report.expect("JSON report was written");
+    assert_eq!(report["results"][0]["response"]["data"]["headers"]["x-proxied"], "yes");
+    // --noproxy disables the env proxy.
+    let out = run_bru_env(
+        &dir,
+        &["run", "01-get-echo.bru", "--env", "local", "--noproxy", "-o", "report.json", "-f", "json"],
+        &[("HTTP_PROXY", &proxy_url), ("no_proxy", "")],
+    );
+    assert_eq!(out.status, Some(0), "stdout:\n{}", out.stdout);
+    let report = out.report.expect("JSON report was written");
+    assert!(report["results"][0]["response"]["data"]["headers"].get("x-proxied").is_none());
+}
+
+#[test]
+fn collection_proxy_and_bypass() {
+    ensure_server();
+    ensure_proxy_server();
+    let dir = stage_collection("collproxy", &[]);
+    let write_bruno_json = |bypass: &str| {
+        let cfg = serde_json::json!({
+            "name": "bru-rs-fixture", "type": "collection", "version": "1",
+            "proxy": {
+                "enabled": true, "protocol": "http", "hostname": "127.0.0.1",
+                "port": PROXY_PORT, "auth": {"enabled": false}, "bypassProxy": bypass
+            }
+        });
+        fs::write(dir.join("bruno.json"), cfg.to_string()).unwrap();
+    };
+    write_bruno_json("");
+    let out = run_bru(&dir, &["run", "01-get-echo.bru", "--env", "local", "-o", "report.json", "-f", "json"]);
+    assert_eq!(out.status, Some(0), "stdout:\n{}", out.stdout);
+    let report = out.report.expect("JSON report was written");
+    assert_eq!(report["results"][0]["response"]["data"]["headers"]["x-proxied"], "yes");
+    // bypassProxy matching the target host skips the proxy.
+    write_bruno_json("127.0.0.1");
+    let out = run_bru(&dir, &["run", "01-get-echo.bru", "--env", "local", "-o", "report.json", "-f", "json"]);
+    assert_eq!(out.status, Some(0), "stdout:\n{}", out.stdout);
+    let report = out.report.expect("JSON report was written");
+    assert!(report["results"][0]["response"]["data"]["headers"].get("x-proxied").is_none());
+}
+
+#[test]
+fn http2_forced_uses_prior_knowledge() {
+    // Forced HTTP/2 against an HTTP/1.1-only server must fail (h2c prior
+    // knowledge), while the default http1 mode succeeds on the same URL.
+    ensure_server();
+    let dir = stage_transport_collection("http2");
+    let out = run_bru(
+        &dir,
+        &["run", "20-cookie-set.bru", "--env", "local", "--http2", "-o", "report.json", "-f", "json"],
+    );
+    assert_eq!(out.status, Some(1), "stdout:\n{}", out.stdout);
+    let report = out.report.expect("JSON report was written");
+    assert_eq!(report["results"][0]["status"], "error");
+    let out = run_bru(
+        &dir,
+        &["run", "20-cookie-set.bru", "--env", "local", "--http-version", "auto", "-o", "report.json", "-f", "json"],
+    );
+    assert_eq!(out.status, Some(0), "stdout:\n{}", out.stdout);
+}
+
+/// Generate a CA + server/client certs (v3, SAN 127.0.0.1) with openssl
+/// and stage an mTLS collection. Returns (collection dir, ca path).
+fn stage_mtls_collection(tag: &str, with_client_cert: bool) -> (PathBuf, PathBuf) {
+    let base = std::env::temp_dir().join(format!("bru-rs-it-{}-{tag}", std::process::id()));
+    if base.exists() {
+        fs::remove_dir_all(&base).unwrap();
+    }
+    let certs = base.join("certs");
+    fs::create_dir_all(&certs).unwrap();
+    let run = |args: &[&str]| {
+        let st = Command::new("openssl")
+            .args(args)
+            .current_dir(&certs)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .expect("openssl required for the mTLS test");
+        assert!(st.success(), "openssl {args:?} failed");
+    };
+    run(&["req", "-x509", "-newkey", "rsa:2048", "-keyout", "ca.key", "-out", "ca.crt",
+           "-days", "2", "-nodes", "-subj", "/CN=bru-rs-test-ca",
+           "-addext", "basicConstraints=critical,CA:TRUE", "-addext", "keyUsage=critical,keyCertSign,cRLSign"]);
+    run(&["req", "-newkey", "rsa:2048", "-keyout", "server.key", "-out", "server.csr",
+           "-nodes", "-subj", "/CN=localhost"]);
+    fs::write(certs.join("server.cnf"),
+        "subjectAltName=IP:127.0.0.1,DNS:localhost\nbasicConstraints=CA:FALSE\nkeyUsage=digitalSignature,keyEncipherment\nextendedKeyUsage=serverAuth\n").unwrap();
+    run(&["x509", "-req", "-in", "server.csr", "-CA", "ca.crt", "-CAkey", "ca.key",
+           "-CAcreateserial", "-out", "server.crt", "-days", "2", "-extfile", "server.cnf"]);
+    run(&["req", "-newkey", "rsa:2048", "-keyout", "client.key", "-out", "client.csr",
+           "-nodes", "-subj", "/CN=bru-rs-client"]);
+    fs::write(certs.join("client.cnf"),
+        "basicConstraints=CA:FALSE\nkeyUsage=digitalSignature\nextendedKeyUsage=clientAuth\n").unwrap();
+    run(&["x509", "-req", "-in", "client.csr", "-CA", "ca.crt", "-CAkey", "ca.key",
+           "-CAcreateserial", "-out", "client.crt", "-days", "2", "-extfile", "client.cnf"]);
+
+    let col = base.join("collection");
+    fs::create_dir_all(col.join("environments")).unwrap();
+    fs::copy(certs.join("client.crt"), col.join("client.crt")).unwrap();
+    fs::copy(certs.join("client.key"), col.join("client.key")).unwrap();
+    let bruno_json = if with_client_cert {
+        serde_json::json!({
+            "name": "bru-rs-mtls-fixture", "type": "collection", "version": "1",
+            "clientCertificates": {"certs": [{
+                "domain": "127.0.0.1", "type": "cert",
+                "certFilePath": "client.crt", "keyFilePath": "client.key"
+            }]}
+        })
+    } else {
+        serde_json::json!({"name": "bru-rs-mtls-fixture", "type": "collection", "version": "1"})
+    };
+    fs::write(col.join("bruno.json"), bruno_json.to_string()).unwrap();
+    fs::write(
+        col.join("environments/local.bru"),
+        format!("vars {{\n  baseUrl: https://127.0.0.1:{TLS_PORT}\n}}\n"),
+    )
+    .unwrap();
+    fs::write(
+        col.join("01-mtls.bru"),
+        "meta {\n  name: MTLS Echo\n  type: http\n  seq: 1\n}\n\nget {\n  url: {{baseUrl}}/echo\n  body: none\n  auth: none\n}\n\nassert {\n  res.status: eq 200\n  res.body.ok: eq true\n  res.body.clientVerified: eq true\n}\n",
+    )
+    .unwrap();
+    (col, certs.join("ca.crt"))
+}
+
+#[test]
+fn mtls_client_certificate_is_presented() {
+    // Self-signed CA + a TLS server that requires a client certificate:
+    // the run passes only when bruno.json's clientCertificates entry is
+    // actually presented, and fails the handshake without it.
+    let (col, ca) = stage_mtls_collection("mtls", true);
+    let certs_dir = ca.parent().unwrap().to_path_buf();
+    let mut tls_child = Command::new("python3")
+        .arg(fixtures_dir().join("tls_server.py"))
+        .arg(TLS_PORT.to_string())
+        .arg(&certs_dir)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("failed to spawn tls server (python3 required)");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < deadline {
+        if std::net::TcpStream::connect(("127.0.0.1", TLS_PORT)).is_ok() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let ca_str = ca.to_string_lossy().to_string();
+    let out = run_bru(&col, &["run", "--env", "local", "--cacert", &ca_str]);
+    assert_eq!(out.status, Some(0), "stdout:\n{}\nstderr:\n{}", out.stdout, out.stderr);
+
+    // Same server, collection without clientCertificates: handshake fails.
+    let (col2, _) = stage_mtls_collection("mtls-nocert", false);
+    let out = run_bru(&col2, &["run", "--env", "local", "--cacert", &ca_str, "-o", "report.json", "-f", "json"]);
+    assert_eq!(out.status, Some(1), "stdout:\n{}", out.stdout);
+    let report = out.report.expect("JSON report was written");
+    assert_eq!(report["results"][0]["status"], "error");
+    let _ = tls_child.kill();
 }
 
 #[test]

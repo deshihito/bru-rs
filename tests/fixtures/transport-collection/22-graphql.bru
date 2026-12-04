@@ -1,0 +1,33 @@
+meta {
+  name: GraphQL Query
+  type: http
+  seq: 22
+}
+
+post {
+  url: {{baseUrl}}/echo
+  body: graphql
+  auth: none
+}
+
+body:graphql {
+  query GetUser($id: Int) {
+    user(id: $id) {
+      name
+    }
+  }
+}
+
+body:graphql:vars {
+  {
+    "userId": 7,
+    "who": "{{who}}"
+  }
+}
+
+assert {
+  res.status: eq 200
+  res.body.body.query: contains user(id: $id)
+  res.body.body.variables.userId: eq 7
+  res.body.body.variables.who: eq world
+}
