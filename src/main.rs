@@ -4,6 +4,8 @@
 //! docs/SPEC.md for the full specification and the list of v1 deviations.
 
 mod assert;
+#[allow(dead_code)] // wired into the runner by the integration step
+mod auth_ext;
 mod bru;
 mod collection;
 mod interp;
