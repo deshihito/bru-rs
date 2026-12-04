@@ -7,6 +7,7 @@ mod assert;
 mod bru;
 mod collection;
 mod interp;
+mod jsrt;
 mod report;
 mod runner;
 
