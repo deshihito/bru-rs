@@ -11,7 +11,9 @@ Endpoints:
   /token            -> {"token": "chained-value-123", "user": {"id": 7}}
 """
 import base64
+import hashlib
 import json
+import re
 import sys
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
@@ -54,6 +56,47 @@ class Handler(BaseHTTPRequestHandler):
                 self._send_json(200, {"ok": True})
             else:
                 self._send_json(401, {"ok": False})
+            return
+        if path == "/protected/digest":
+            # Fixed-nonce Digest endpoint (RFC 7616, MD5, qop=auth). The
+            # expected response is computed independently here from the
+            # Authorization header the client sends back.
+            realm = "testrealm@host.com"
+            nonce = "dcd98b7102dd2f0e8b11d0f600bfb0c093"
+            auth = headers.get("authorization", "")
+            if not auth.startswith("Digest "):
+                data = json.dumps({"ok": False}).encode()
+                self.send_response(401)
+                self.send_header("Content-Type", "application/json")
+                self.send_header(
+                    "WWW-Authenticate",
+                    f'Digest realm="{realm}", nonce="{nonce}", '
+                    f'qop="auth", algorithm=MD5, opaque="op123"',
+                )
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+                return
+            fields = dict(re.findall(r'(\w+)="([^"]*)"', auth))
+            fields.update(dict(re.findall(r"(\w+)=([^\s,\"]+)", auth)))
+            ha1 = hashlib.md5(
+                f"{fields.get('username')}:{realm}:Circle Of Life".encode()
+            ).hexdigest()
+            ha2 = hashlib.md5(
+                f"{self.command}:{fields.get('uri')}".encode()
+            ).hexdigest()
+            expected = hashlib.md5(
+                f"{ha1}:{nonce}:{fields.get('nc')}:{fields.get('cnonce')}"
+                f":auth:{ha2}".encode()
+            ).hexdigest()
+            if (
+                fields.get("username") == "Mufasa"
+                and fields.get("nonce") == nonce
+                and fields.get("response") == expected
+            ):
+                self._send_json(200, {"ok": True, "user": fields["username"]})
+            else:
+                self._send_json(403, {"ok": False})
             return
         if path == "/token":
             self._send_json(200, {"token": "chained-value-123", "user": {"id": 7}})

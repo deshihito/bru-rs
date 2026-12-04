@@ -1,0 +1,26 @@
+meta {
+  name: AWSv4 Signed Echo
+  type: http
+  seq: 2
+}
+
+get {
+  url: {{baseUrl}}/echo
+  body: none
+  auth: awsv4
+}
+
+auth:awsv4 {
+  accessKeyId: AKIDEXAMPLE
+  secretAccessKey: wJalrXUtnFEMI/K7MDENG+bPxRfiCYEXAMPLEKEY
+  sessionToken: tok-123
+  service: execute-api
+  region: us-east-1
+}
+
+assert {
+  res.status: eq 200
+  res.body.headers.x-amz-security-token: eq tok-123
+  res.body.headers.x-amz-date: isDefined
+  res.body.headers.authorization: startsWith AWS4-HMAC-SHA256
+}

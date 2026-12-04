@@ -388,6 +388,7 @@ pub struct AuthConfig {
     pub apikey: Option<(String, String, String)>, // key, value, placement
     pub ntlm: Option<(String, String, String)>,   // username, password, domain
     pub wsse: Option<(String, String)>,          // username, password
+    pub digest: Option<(String, String)>,        // username, password
     pub oauth2_additional_params: Vec<OAuth2AdditionalParam>,
     pub raw: BTreeMap<String, BTreeMap<String, String>>,
 }
@@ -445,6 +446,12 @@ fn extract_auth(parsed: &ParsedFile, mode: Option<String>) -> AuthConfig {
                 }
                 if kind == "wsse" {
                     auth.wsse = Some((
+                        map.get("username").cloned().unwrap_or_default(),
+                        map.get("password").cloned().unwrap_or_default(),
+                    ));
+                }
+                if kind == "digest" {
+                    auth.digest = Some((
                         map.get("username").cloned().unwrap_or_default(),
                         map.get("password").cloned().unwrap_or_default(),
                     ));

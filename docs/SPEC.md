@@ -251,8 +251,8 @@ item = {
 | `basic` | `Authorization: Basic base64(username:password)` | 実装 |
 | `bearer` | `Authorization: Bearer {token}` | 実装 |
 | `apikey` | placement=header ならその名前のヘッダ、queryparams なら URL クエリ（§6.2） | 実装 |
-| `digest` | 401 チャレンジへの応答として資格情報を送る | note を出して無認証で送信（未実装） |
-| `awsv4` | SigV4 署名 | note を出して無認証で送信（未実装） |
+| `digest` | 401 チャレンジへの応答として資格情報を送る | 実装（auth_ext::digest＋runner のリトライ）。本家 digestauth-helper.js どおりチャレンジ応答方式: 無認証で送り、401＋`WWW-Authenticate: Digest`（かつリクエストに Authorization が無い場合）に応えて1回だけ再送する。対応は **MD5 のみ**（本家も MD5 以外は 401 を棄却。MD5-sess / SHA-256 / auth-int は本家にも無い）。qop は `auth` のみ判定し、無ければ RFC 2069 式。nc は固定 `00000001`、cnonce は 24 バイト乱数の hex |
+| `awsv4` | SigV4 署名 | 実装（auth_ext::awsv4）。本家は awsv4auth-helper.js が aws4-axios（aws4 パッケージ）でヘッダ署名する。region/service 未指定時はホスト名から推定し region は us-east-1 にフォールバック（aws4 準拠）。sessionToken は `X-Amz-Security-Token` ヘッダとして署名対象に含める。クエリ署名（presign）は本家も使わない。profileName は `~/.aws/credentials`（または `$AWS_SHARED_CREDENTIALS_FILE`）の該当セクションから解決する（fromIni 相当。ただし `~/.aws/config` は見ない）。資格情報が欠けている場合は警告して無署名で送る（本家準拠） |
 | `ntlm` | 401 + `WWW-Authenticate: NTLM` への Type1→Type2→Type3 ハンドシェイク（同一接続） | 実装。MIC は統合側でトランスクリプト（Type1‖Type2‖Type3・MIC ゼロ）に対する HMAC-MD5(session base key) として計算し、Version ネゴシエーション時のオフセット 72 に書く。キー交換（EncryptedRandomSessionKey）は行わないため、その場合のセッションキーは session base key そのものになる。接続再利用は reqwest のプール経由（keep-alive 前提） |
 | `oauth1` | `bruno-requests` の applyOAuth1ToRequest で署名。placement は header（既定）/ query / body | 実装（auth_ext::oauth1）。query は `searchParams.set` 相当、body はフォームへ oauth パラメータを set し、非フォーム時は Content-Type を form-urlencoded に切り替える |
 | `oauth2` | client_credentials / password グラントでトークンを取得し配置（token_placement: header（既定）/ url、token_header_prefix、token_query_key）。トークンは tokenStore にキャッシュされ同一 run 内で再利用 | 実装（auth_ext::oauth2）。キャッシュキーは credentials_id + トークン URL + client_id + grant_type + username で、失効（expires_in 経過）まで再利用。取得失敗はリクエストエラー。authorization_code の対話ステップと auto_refresh は未実装（code / refresh_token が .bru に直接書かれている場合は交換・更新リクエストとして処理する） |
@@ -356,7 +356,7 @@ item = {
 
 ### 8.4 HTML レポート
 
-本家は `bruno-cli/src/reporters/html.js` が生成する。v1 未実装で、`--reporter-html` または `-f html` を指定すると note を出してその形式だけをスキップする（終了コードには影響しない）。
+本家は `bruno-cli/src/reporters/html.js` が `@usebruno/common` の `generateHtmlReport`（`bruno-common/src/runner/reports/html/`）を呼ぶ。実体は Vue＋naive-ui を CDN（unpkg）から読み込む SPA で、実行結果一式を base64 JSON として埋め込み、サマリ（totalRequests 等）とリクエスト一覧（リクエスト/レスポンス詳細、assert/test 結果）を描画する。bru-rs も単一 HTML に結果サマリとリクエスト一覧（メソッド・URL・ステータス・所要時間・assert/test 結果・リクエスト/レスポンスボディ）を出す実装にした（`src/report.rs` の `make_html_report`）。差異: (1) bru-rs は外部リソースを一切読まない静的 HTML で、描画済みテキストとして同じ情報を含む。(2) 機械可読データは base64 ではなく `application/json` スクリプトブロックに JSON レポートそのものを埋め込む。(3) バイト一致は狙わない（本家は SPA のため比較不能）。
 
 ### 8.5 出力先
 
@@ -416,5 +416,6 @@ npm 公開の `@usebruno/cli@1.16.0` を実機で動かして確定したもの�
 14. **秘密変数の補間。** npm 版では `{{secretName}}` が文字列 `null` に解決される（実測: パスが `/echo/nullx` になった）。ref-bruno の `envToJson.js` は値 `''` を返すため、bru-rs は `''` に解決する（パスは `/echo/x`）。ref を正とした意図的差異。
 15. **JUnit のバイト差。** §8.6 のとおり。bru-rs は ref-bruno の junit.js の形式（`file` 属性、classname はパス、XML 宣言に encoding 付き）を実装する。属性順と改行は xmlbuilder の整形に完全には一致しない。
 16. **コンソール出力の色付け。** bru-rs は色コードを一切出さない。本家は chalk で、色対応端末では色付けする（この環境の pty 実測では無色だった）。記号（✓/✕）と文面は一致させるが、色は再現しない。
-17. **残る未実装・制約。** (a) digest / awsv4 認証は note を出して無認証で送る。(b) OAuth2 の authorization_code 対話ステップ（ブラウザ認可）と自動リフレッシュは未実装。(c) NTLM は reqwest のコネクションプールでの再利用が前提で、サーバーが接続を切る場合はハンドシェイクが成立しないことがある。キー交換を行うサーバー構成では MIC のセッションキーが本家（axios-ntlm）と異なる可能性がある。(d) JS のグローバル環境変数と `bru.sendRequest` は未対応（後者は明示エラー）。(e) HTML レポーターは未実装（§8.4）。
+17. **残る未実装・制約。** (a) digest 認証は本家どおり MD5 のみ（MD5-sess / SHA-256 / auth-int は本家にも無い）。awsv4 の profileName 解決は `~/.aws/credentials` のみで `~/.aws/config` を見ない。awsv4 の canonical URI は既存の `%XX` を再エンコードする（aws4 の encodeURI 方式とはエンコード済みパスで差が出うる）。multipart ボディの awsv4 署名はペイロードハッシュを空ボディで計算する。(b) OAuth2 の authorization_code 対話ステップ（ブラウザ認可）と自動リフレッシュは未実装。(c) NTLM は reqwest のコネクションプールでの再利用が前提で、サーバーが接続を切る場合はハンドシェイクが成立しないことがある。キー交換を行うサーバー構成では MIC のセッションキーが本家（axios-ntlm）と異なる可能性がある。(d) JS のグローバル環境変数と `bru.sendRequest` は未対応（後者は明示エラー）。(e) HTML レポーターは実装済みだが本家（CDN 依存の Vue SPA）とは構造が異なる（§8.4）。
+19. **digest / awsv4 / HTML レポーターの実装（2026-12-04 追加）。** digest は RFC 7616 §3.9.1 の実例（Mufasa、response `6629fae49393a05397450978507c4ef1`）で単体検証し、固定 nonce の簡易 digest サーバー（`tests/fixtures/echo_server.py` の `/protected/digest`、期待 response をサーバー側で独立計算）との往復で 200 を確認した（統合テスト `digest_and_awsv4_auth_round_trip`、`tests/fixtures/auth-collection`）。awsv4 は AWS 公式 aws-sig-v4-test-suite の get-vanilla（署名 `5fa00fa31553b73ebf1942676e86291e8372ff2a2260956d9b8aae1d763fbf31`）と get-vanilla-query-order-key-case、AWS ドキュメントの IAM ListUsers 実例で単体検証し、echo サーバーで `Authorization` / `X-Amz-Date` / `X-Amz-Security-Token` の存在と形式を同統合テストで確認した。HTML レポーターは同統合テストでサマリとリクエスト一覧の含有を確認した（npm 版の実出力採取は行わず、ref-bruno の template.ts を根拠にした）。
 18. **`bru import` / `bru docs` は未実装。** 本家 import は `@usebruno/converters`（OpenAPI/WSDL/Postman 変換）、docs generate は同 converters の `brunoToOpenCollection` と bruno-common の `generateApiDocsHtml` に依存する大規模機能のため、bru-rs では「未実装を明示するメッセージ＋終了コード 255」とした。再現条件: converters 相当の変換器を実装すること。

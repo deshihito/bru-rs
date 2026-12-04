@@ -680,3 +680,69 @@ fn import_and_docs_are_explicitly_unimplemented() {
         );
     }
 }
+
+#[test]
+fn digest_and_awsv4_auth_round_trip() {
+    ensure_server();
+    let dir = std::env::temp_dir().join(format!("bru-rs-it-{}-auth", std::process::id()));
+    if dir.exists() {
+        fs::remove_dir_all(&dir).unwrap();
+    }
+    copy_dir(&fixtures_dir().join("auth-collection"), &dir);
+    let out = run_bru(
+        &dir,
+        &["run", "--env", "local", "-o", "report.json", "-f", "json"],
+    );
+    assert_eq!(
+        out.status,
+        Some(0),
+        "stdout:\n{}\nstderr:\n{}",
+        out.stdout, out.stderr
+    );
+    let report = out.report.expect("JSON report was written");
+    let failed = failed_asserts_by_file(&report);
+    for (file, count) in &failed {
+        assert_eq!(count, &0, "failed asserts in {file}");
+    }
+    // The AWSv4 request reached the echo server with a SigV4
+    // Authorization header in the documented shape.
+    let results = report["results"].as_array().unwrap();
+    let aws = results
+        .iter()
+        .find(|r| r["name"] == "AWSv4 Signed Echo")
+        .expect("awsv4 result present");
+    let auth = aws["response"]["data"]["headers"]["authorization"]
+        .as_str()
+        .expect("authorization header echoed");
+    assert!(
+        auth.starts_with(
+            "AWS4-HMAC-SHA256 Credential=AKIDEXAMPLE/\
+             "
+        ) || auth.contains("Credential=AKIDEXAMPLE/"),
+        "authorization: {auth}"
+    );
+    assert!(auth.contains("/us-east-1/execute-api/aws4_request"), "authorization: {auth}");
+    assert!(auth.contains("SignedHeaders="), "authorization: {auth}");
+    assert!(auth.contains("x-amz-security-token"), "authorization: {auth}");
+    assert!(auth.contains("Signature="), "authorization: {auth}");
+
+    // HTML reporter: single self-contained file carrying the summary
+    // and the request list.
+    let out = run_bru(&dir, &["run", "--env", "local", "--reporter-html", "report.html"]);
+    assert_eq!(
+        out.status,
+        Some(0),
+        "stdout:\n{}\nstderr:\n{}",
+        out.stdout, out.stderr
+    );
+    assert!(
+        out.stdout.contains("Wrote html results to report.html"),
+        "stdout:\n{}",
+        out.stdout
+    );
+    let html = fs::read_to_string(dir.join("report.html")).expect("html report written");
+    assert!(html.contains("Digest Round Trip"), "html missing digest request");
+    assert!(html.contains("AWSv4 Signed Echo"), "html missing awsv4 request");
+    assert!(html.contains("Passed"), "html missing summary");
+    let _ = fs::remove_dir_all(&dir);
+}

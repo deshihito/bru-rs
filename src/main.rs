@@ -15,7 +15,7 @@ mod runner;
 use bru::parse_env_file;
 use collection::{effective_tags, get_call_stack, load_collection, LoadError};
 use interp::VarContext;
-use report::{make_json_report, make_junit_report, print_run_summary};
+use report::{make_html_report, make_json_report, make_junit_report, print_run_summary};
 use runner::{
     skipped_file_result, skipped_result, ClientCertConfig, Executor, GlobalOptions,
     HttpVersionMode, RunResult,
@@ -588,10 +588,7 @@ fn run_command(args: &[String]) -> ExitCode {
         let content = match format.as_str() {
             "json" => make_json_report(&summary, &results),
             "junit" => make_junit_report(&results),
-            "html" => {
-                eprintln!("[bru-rs] note: the html reporter is not implemented in v1; skipping {path}");
-                continue;
-            }
+            "html" => make_html_report(&summary, &results),
             _ => continue,
         };
         if let Err(e) = std::fs::write(&report_path, content) {

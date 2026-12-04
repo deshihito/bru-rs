@@ -1,0 +1,22 @@
+meta {
+  name: Digest Round Trip
+  type: http
+  seq: 1
+}
+
+get {
+  url: {{baseUrl}}/protected/digest
+  body: none
+  auth: digest
+}
+
+auth:digest {
+  username: Mufasa
+  password: Circle Of Life
+}
+
+assert {
+  res.status: eq 200
+  res.body.ok: eq true
+  res.body.user: eq Mufasa
+}

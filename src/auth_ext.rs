@@ -1579,6 +1579,477 @@ pub mod oauth2 {
 }
 
 // ---------------------------------------------------------------------------
+// HTTP Digest authentication — upstream:
+// packages/bruno-requests/src/auth/digestauth-helper.js. Bruno's scheme is
+// challenge/response, not preemptive: the request is sent unauthenticated,
+// and on a 401 with a `WWW-Authenticate: Digest ...` challenge (and no
+// Authorization header already present on the request) it is retried once
+// with a computed `Authorization: Digest ...` header. Only MD5 is
+// supported upstream: any other `algorithm` value rejects the 401. There
+// is no *-sess and no auth-int support; qop handling considers only the
+// value `auth` (no qop at all falls back to the RFC 2069 style response).
+// ---------------------------------------------------------------------------
+
+pub mod digest {
+    use super::*;
+
+    fn md5_hex(input: &str) -> String {
+        use md5::Digest as _;
+        let mut h = md5::Md5::new();
+        h.update(input.as_bytes());
+        hex_lower(&h.finalize())
+    }
+
+    /// Parsed `WWW-Authenticate: Digest` challenge.
+    #[derive(Debug, Clone, Default, PartialEq, Eq)]
+    pub struct Challenge {
+        pub realm: String,
+        pub nonce: String,
+        pub qop: Option<String>,
+        pub algorithm: Option<String>,
+        pub opaque: Option<String>,
+        pub stale: bool,
+    }
+
+    /// Parse a `WWW-Authenticate` header value. Returns None when the value
+    /// does not carry the Digest scheme. Key/value pairs are parsed with
+    /// quoted-string awareness (commas and `=` inside quotes are data);
+    /// upstream splits naively on commas, which misparses a quoted
+    /// `qop="auth,auth-int"` — the outcome for such a challenge is the
+    /// same here because only `auth` is consulted either way.
+    pub fn parse_challenge(header: &str) -> Option<Challenge> {
+        let header = header.trim();
+        let rest = header
+            .get(..6)
+            .filter(|p| p.eq_ignore_ascii_case("Digest"))
+            .map(|_| &header[6..])?;
+        if !(rest.is_empty() || rest.starts_with(|c: char| c.is_whitespace())) {
+            return None;
+        }
+        let mut ch = Challenge::default();
+        let bytes = rest.as_bytes();
+        let mut i = 0usize;
+        while i < bytes.len() {
+            // skip separators
+            while i < bytes.len() && (bytes[i] == b',' || bytes[i].is_ascii_whitespace()) {
+                i += 1;
+            }
+            if i >= bytes.len() {
+                break;
+            }
+            let key_start = i;
+            while i < bytes.len() && bytes[i] != b'=' && bytes[i] != b',' {
+                i += 1;
+            }
+            if i >= bytes.len() || bytes[i] != b'=' {
+                break;
+            }
+            let key = rest[key_start..i].trim().to_lowercase();
+            i += 1; // '='
+            let value: String;
+            if i < bytes.len() && bytes[i] == b'"' {
+                i += 1;
+                let mut v = String::new();
+                while i < bytes.len() && bytes[i] != b'"' {
+                    if bytes[i] == b'\\' && i + 1 < bytes.len() {
+                        i += 1;
+                    }
+                    // copy one UTF-8 char
+                    let b = bytes[i];
+                    let len = if b < 0x80 {
+                        1
+                    } else if b >> 5 == 0b110 {
+                        2
+                    } else if b >> 4 == 0b1110 {
+                        3
+                    } else {
+                        4
+                    };
+                    v.push_str(&rest[i..(i + len).min(rest.len())]);
+                    i += len;
+                }
+                i += 1; // closing quote
+                value = v;
+            } else {
+                let start = i;
+                while i < bytes.len() && bytes[i] != b',' {
+                    i += 1;
+                }
+                value = rest[start..i].trim().to_string();
+            }
+            match key.as_str() {
+                "realm" => ch.realm = value,
+                "nonce" => ch.nonce = value,
+                "qop" => ch.qop = Some(value),
+                "algorithm" => ch.algorithm = Some(value),
+                "opaque" => ch.opaque = Some(value),
+                "stale" => ch.stale = value.eq_ignore_ascii_case("true"),
+                _ => {}
+            }
+        }
+        Some(ch)
+    }
+
+    /// True when any of the response's `WWW-Authenticate` values carries a
+    /// Digest challenge (upstream `containsDigestHeader`).
+    pub fn find_challenge<'a, I: Iterator<Item = &'a str>>(values: I) -> Option<Challenge> {
+        values.filter_map(parse_challenge).next()
+    }
+
+    /// The nonce count upstream always sends.
+    pub const NONCE_COUNT: &str = "00000001";
+
+    /// cnonce the way upstream generates it: 24 random bytes, hex-encoded
+    /// (48 lowercase hex characters).
+    pub fn generate_cnonce() -> String {
+        hex_lower(&random_bytes(24))
+    }
+
+    /// HA1 / HA2 / response for fixed inputs (the testable core).
+    pub fn compute_response(
+        username: &str,
+        password: &str,
+        method: &str,
+        uri: &str,
+        challenge: &Challenge,
+        cnonce: &str,
+    ) -> Result<String, String> {
+        if challenge.realm.is_empty() || challenge.nonce.is_empty() {
+            return Err("Missing required auth details (realm or nonce)".into());
+        }
+        if let Some(alg) = &challenge.algorithm {
+            if !alg.eq_ignore_ascii_case("MD5") {
+                return Err(format!("Unsupported Digest algorithm: {alg}"));
+            }
+        }
+        let ha1 = md5_hex(&format!("{username}:{}:{password}", challenge.realm));
+        let ha2 = md5_hex(&format!("{}:{uri}", method.to_uppercase()));
+        if uses_qop_auth(challenge) {
+            Ok(md5_hex(&format!(
+                "{ha1}:{}:{NONCE_COUNT}:{cnonce}:auth:{ha2}",
+                challenge.nonce
+            )))
+        } else {
+            Ok(md5_hex(&format!("{ha1}:{}:{ha2}", challenge.nonce)))
+        }
+    }
+
+    fn uses_qop_auth(challenge: &Challenge) -> bool {
+        challenge
+            .qop
+            .as_deref()
+            .map(|q| q.split(',').any(|p| p.trim().eq_ignore_ascii_case("auth")))
+            .unwrap_or(false)
+    }
+
+    /// Build the full `Authorization: Digest ...` header value, with the
+    /// field order upstream emits: username, realm, nonce, uri, response,
+    /// then (qop case only) qop / algorithm / nc / cnonce as unquoted
+    /// tokens except cnonce, then opaque when the challenge carried one.
+    pub fn authorization_header(
+        username: &str,
+        password: &str,
+        method: &str,
+        uri: &str,
+        challenge: &Challenge,
+        cnonce: &str,
+    ) -> Result<String, String> {
+        if username.trim().is_empty() || password.trim().is_empty() {
+            return Err(
+                "Required Digest Auth fields (username/password) are not present".into(),
+            );
+        }
+        let response = compute_response(username, password, method, uri, challenge, cnonce)?;
+        let mut fields = vec![
+            format!("username=\"{username}\""),
+            format!("realm=\"{}\"", challenge.realm),
+            format!("nonce=\"{}\"", challenge.nonce),
+            format!("uri=\"{uri}\""),
+            format!("response=\"{response}\""),
+        ];
+        if uses_qop_auth(challenge) {
+            fields.push("qop=auth".into());
+            fields.push("algorithm=MD5".into());
+            fields.push(format!("nc={NONCE_COUNT}"));
+            fields.push(format!("cnonce=\"{cnonce}\""));
+        }
+        if let Some(opaque) = &challenge.opaque {
+            fields.push(format!("opaque=\"{opaque}\""));
+        }
+        Ok(format!("Digest {}", fields.join(", ")))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// AWS Signature Version 4 — upstream:
+// packages/bruno-cli/src/runner/awsv4auth-helper.js, which resolves an
+// optional profileName through @aws-sdk/credential-providers' fromIni and
+// then signs with the aws4-axios interceptor (the `aws4` package). That
+// signer is a header signer (no presigned/query mode is used by Bruno):
+// it adds X-Amz-Date, X-Amz-Security-Token when a session token is
+// present, and an Authorization header carrying a standard SigV4
+// signature over host + the request headers. Region/service come from the
+// config; when absent, aws4 infers them from the hostname and falls back
+// to region us-east-1. This implementation follows the AWS SigV4 spec
+// (canonical request / string to sign / HMAC key chain) with the same
+// defaults; the canonicalisation is validated against the official
+// aws-sig-v4-test-suite vectors.
+// ---------------------------------------------------------------------------
+
+pub mod awsv4 {
+    use super::*;
+    use std::collections::BTreeMap;
+
+    /// Mirrors the `auth:awsv4` block of a .bru file (camelCase keys).
+    #[derive(Debug, Clone, Default)]
+    pub struct AwsV4Config {
+        pub access_key_id: String,
+        pub secret_access_key: String,
+        pub session_token: Option<String>,
+        pub service: String,
+        pub region: String,
+        pub profile_name: Option<String>,
+    }
+
+    fn is_present(s: &str) -> bool {
+        let t = s.trim();
+        !t.is_empty() && t != "undefined"
+    }
+
+    /// Effective region: config value, else us-east-1 (aws4's fallback).
+    pub fn effective_region(cfg: &AwsV4Config) -> String {
+        if is_present(&cfg.region) {
+            cfg.region.trim().to_string()
+        } else {
+            "us-east-1".to_string()
+        }
+    }
+
+    /// Effective service: config value, else inferred from the hostname
+    /// the way aws4 does (first DNS label, e.g. `s3` for
+    /// s3.amazonaws.com, `execute-api` style hosts keep their label).
+    pub fn effective_service(cfg: &AwsV4Config, url: &str) -> String {
+        if is_present(&cfg.service) {
+            return cfg.service.trim().to_string();
+        }
+        let host = parse_url(url).map(|p| p.hostname).unwrap_or_default();
+        host.split('.').next().unwrap_or("").to_string()
+    }
+
+    /// Resolve `profileName` from the shared credentials file, mirroring
+    /// fromIni({profile, ignoreCache}): on success the profile's
+    /// accessKeyId / secretAccessKey / sessionToken replace the config
+    /// values; on failure the config is returned unchanged (upstream logs
+    /// "Failed to fetch credentials from AWS profile." and continues).
+    /// File resolution: $AWS_SHARED_CREDENTIALS_FILE or ~/.aws/credentials.
+    /// Unlike fromIni, the config file (~/.aws/config, [profile name]
+    /// sections) is not consulted.
+    pub fn resolve_credentials(cfg: &AwsV4Config) -> AwsV4Config {
+        let Some(profile) = cfg.profile_name.as_deref().filter(|p| is_present(p)) else {
+            return cfg.clone();
+        };
+        let path = std::env::var_os("AWS_SHARED_CREDENTIALS_FILE")
+            .map(std::path::PathBuf::from)
+            .or_else(|| {
+                std::env::var_os("HOME").map(|h| {
+                    std::path::PathBuf::from(h).join(".aws").join("credentials")
+                })
+            });
+        let Some(path) = path else { return cfg.clone() };
+        let Ok(text) = std::fs::read_to_string(&path) else {
+            return cfg.clone();
+        };
+        let mut in_section = false;
+        let mut found = false;
+        let (mut akid, mut secret, mut token) = (None, None, None);
+        for line in text.lines() {
+            let line = line.trim();
+            if line.starts_with('[') && line.ends_with(']') {
+                in_section = &line[1..line.len() - 1] == profile;
+                found = found || in_section;
+                continue;
+            }
+            if !in_section || line.starts_with('#') || line.starts_with(';') {
+                continue;
+            }
+            if let Some((k, v)) = line.split_once('=') {
+                let v = v.trim().to_string();
+                match k.trim() {
+                    "aws_access_key_id" => akid = Some(v),
+                    "aws_secret_access_key" => secret = Some(v),
+                    "aws_session_token" => token = Some(v),
+                    _ => {}
+                }
+            }
+        }
+        if !found {
+            return cfg.clone();
+        }
+        let mut out = cfg.clone();
+        if let Some(v) = akid {
+            out.access_key_id = v;
+        }
+        if let Some(v) = secret {
+            out.secret_access_key = v;
+        }
+        out.session_token = token.or(out.session_token);
+        out
+    }
+
+    /// Format unix millis as an amz-date (`YYYYMMDDTHHMMSSZ`, UTC).
+    pub fn amz_date_from_unix_millis(millis: i64) -> String {
+        let (y, mo, d, h, mi, s, _) = civil_from_unix_millis(millis);
+        format!("{y:04}{mo:02}{d:02}T{h:02}:{mi:02}:{s:02}Z")
+    }
+
+    pub fn amz_date_now() -> String {
+        amz_date_from_unix_millis(now_unix_millis())
+    }
+
+    fn sha256_hex(data: &[u8]) -> String {
+        hex_lower(&sha256(data))
+    }
+
+    /// RFC 3986 URI encoding for SigV4 (unreserved bytes kept, `/` kept
+    /// only when `keep_slash`).
+    fn uri_encode(s: &str, keep_slash: bool) -> String {
+        let mut out = String::new();
+        for b in s.bytes() {
+            match b {
+                b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                    out.push(b as char)
+                }
+                b'/' if keep_slash => out.push('/'),
+                _ => out.push_str(&format!("%{b:02X}")),
+            }
+        }
+        out
+    }
+
+    /// Canonical URI: each path segment URI-encoded, slashes preserved;
+    /// an empty path becomes `/`. (Already-encoded input is treated as
+    /// literal text, so a literal `%` is re-encoded — same caveat class
+    /// as aws4's encodeURI-based path handling.)
+    pub fn canonical_uri(path: &str) -> String {
+        if path.is_empty() {
+            return "/".to_string();
+        }
+        uri_encode(path, true)
+    }
+
+    /// Canonical query string: names/values decoded, re-encoded, sorted
+    /// by encoded name then value, joined with `&`.
+    pub fn canonical_query(query: &str) -> String {
+        let mut pairs: Vec<(String, String)> = parse_query_string(query)
+            .into_iter()
+            .map(|(k, v)| (uri_encode(&k, false), uri_encode(&v, false)))
+            .collect();
+        pairs.sort();
+        pairs
+            .iter()
+            .map(|(k, v)| format!("{k}={v}"))
+            .collect::<Vec<_>>()
+            .join("&")
+    }
+
+    /// The pieces of a signing operation, exposed for test-vector checks.
+    pub struct SigningParts {
+        pub canonical_request: String,
+        pub string_to_sign: String,
+        pub credential_scope: String,
+        pub signed_headers: String,
+        pub signature: String,
+        pub authorization: String,
+        /// Headers the signer contributes: x-amz-date, and
+        /// x-amz-security-token when a session token is configured.
+        pub added_headers: Vec<(String, String)>,
+    }
+
+    /// Derive the SigV4 signing key (the HMAC chain).
+    pub fn derive_signing_key(secret: &str, date: &str, region: &str, service: &str) -> Vec<u8> {
+        let k_date = hmac_sha256(format!("AWS4{secret}").as_bytes(), date.as_bytes());
+        let k_region = hmac_sha256(&k_date, region.as_bytes());
+        let k_service = hmac_sha256(&k_region, service.as_bytes());
+        hmac_sha256(&k_service, b"aws4_request")
+    }
+
+    /// Sign a request. `headers` are the request's headers as (name,
+    /// value); the signer contributes host (from the URL), x-amz-date
+    /// (`amz_date`, `YYYYMMDDTHHMMSSZ`) and x-amz-security-token when a
+    /// session token is present, and signs host + x-amz-date +
+    /// x-amz-security-token + every other header present, per the SigV4
+    /// spec's canonicalisation (lowercased names, trimmed and
+    /// whitespace-collapsed values). Returns the headers to add/replace.
+    pub fn sign_request(
+        cfg: &AwsV4Config,
+        method: &str,
+        url: &str,
+        headers: &[(String, String)],
+        body: &[u8],
+        amz_date: &str,
+    ) -> Result<SigningParts, String> {
+        if !is_present(&cfg.access_key_id) || !is_present(&cfg.secret_access_key) {
+            return Err("Required Auth Fields are not present".into());
+        }
+        let parts = parse_url(url)?;
+        let region = effective_region(cfg);
+        let service = effective_service(cfg, url);
+        if service.is_empty() {
+            return Err("AWSv4: service could not be determined".into());
+        }
+        let date = amz_date.get(..8).unwrap_or(amz_date);
+
+        let mut hdrs: BTreeMap<String, String> = BTreeMap::new();
+        for (k, v) in headers {
+            let collapsed = v.split_whitespace().collect::<Vec<_>>().join(" ");
+            hdrs.insert(k.to_lowercase(), collapsed);
+        }
+        hdrs.insert("host".into(), parts.host.clone());
+        hdrs.insert("x-amz-date".into(), amz_date.to_string());
+        let mut added_headers = vec![("x-amz-date".to_string(), amz_date.to_string())];
+        if let Some(token) = cfg.session_token.as_deref().filter(|t| is_present(t)) {
+            hdrs.insert("x-amz-security-token".into(), token.to_string());
+            added_headers.push(("x-amz-security-token".to_string(), token.to_string()));
+        }
+        let signed_headers = hdrs.keys().cloned().collect::<Vec<_>>().join(";");
+        let canonical_headers = hdrs
+            .iter()
+            .map(|(k, v)| format!("{k}:{v}\n"))
+            .collect::<String>();
+        let payload_hash = sha256_hex(body);
+        let canonical_request = format!(
+            "{}\n{}\n{}\n{}\n{}\n{}",
+            method.to_uppercase(),
+            canonical_uri(&parts.path),
+            canonical_query(&parts.query),
+            canonical_headers,
+            signed_headers,
+            payload_hash
+        );
+        let credential_scope = format!("{date}/{region}/{service}/aws4_request");
+        let string_to_sign = format!(
+            "AWS4-HMAC-SHA256\n{amz_date}\n{credential_scope}\n{}",
+            sha256_hex(canonical_request.as_bytes())
+        );
+        let signing_key = derive_signing_key(&cfg.secret_access_key, date, &region, &service);
+        let signature = hex_lower(&hmac_sha256(&signing_key, string_to_sign.as_bytes()));
+        let authorization = format!(
+            "AWS4-HMAC-SHA256 Credential={}/{credential_scope}, SignedHeaders={signed_headers}, Signature={signature}",
+            cfg.access_key_id
+        );
+        Ok(SigningParts {
+            canonical_request,
+            string_to_sign,
+            credential_scope,
+            signed_headers,
+            signature,
+            authorization,
+            added_headers,
+        })
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Tests — published vectors:
 // * OAuth1: RFC 5849 §3.1 example; Twitter's documented signed-request
 //   example; RSA-SHA1 expected value produced with OpenSSL (dgst -sha1
@@ -1593,6 +2064,10 @@ pub mod oauth2 {
 //   values printed in MS-NLMP.
 // * OAuth2 PKCE: RFC 7636 Appendix B.
 // * OAuth2 fetch: round-trip against a local Python mock token server.
+// * Digest: RFC 7616 §3.9.1 worked example (Mufasa).
+// * AWSv4: official aws-sig-v4-test-suite get-vanilla and
+//   get-vanilla-query-order-key-case, plus the AWS documentation's IAM
+//   ListUsers signing example.
 // ---------------------------------------------------------------------------
 
 #[cfg(test)]
@@ -2207,5 +2682,195 @@ srv.serve_forever()
 
         let _ = child.kill();
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // ---------------- Digest ----------------
+
+    #[test]
+    fn digest_rfc7616_mufasa_example() {
+        // RFC 7616 §3.9.1 worked example (MD5, qop=auth).
+        let ch = super::digest::Challenge {
+            realm: "testrealm@host.com".into(),
+            nonce: "dcd98b7102dd2f0e8b11d0f600bfb0c093".into(),
+            qop: Some("auth".into()),
+            algorithm: Some("MD5".into()),
+            opaque: Some("5ccc069c403ebaf9f0171e9517f40e41".into()),
+            stale: false,
+        };
+        let resp = super::digest::compute_response(
+            "Mufasa",
+            "Circle Of Life",
+            "GET",
+            "/dir/index.html",
+            &ch,
+            "0a4f113b",
+        )
+        .unwrap();
+        assert_eq!(resp, "6629fae49393a05397450978507c4ef1");
+        let header = super::digest::authorization_header(
+            "Mufasa",
+            "Circle Of Life",
+            "GET",
+            "/dir/index.html",
+            &ch,
+            "0a4f113b",
+        )
+        .unwrap();
+        assert!(header.starts_with("Digest username=\"Mufasa\""), "{header}");
+        assert!(header.contains("response=\"6629fae49393a05397450978507c4ef1\""), "{header}");
+        assert!(header.contains("qop=auth"), "{header}");
+        assert!(header.contains("algorithm=MD5"), "{header}");
+        assert!(header.contains("nc=00000001"), "{header}");
+        assert!(header.contains("cnonce=\"0a4f113b\""), "{header}");
+        assert!(header.contains("opaque=\"5ccc069c403ebaf9f0171e9517f40e41\""), "{header}");
+    }
+
+    #[test]
+    fn digest_parse_challenge_and_no_qop_response() {
+        let ch = super::digest::parse_challenge(
+            "Digest realm=\"r@x\", nonce=\"abc123\", qop=\"auth,auth-int\", algorithm=MD5, opaque=\"op\", stale=false",
+        )
+        .unwrap();
+        assert_eq!(ch.realm, "r@x");
+        assert_eq!(ch.nonce, "abc123");
+        assert_eq!(ch.qop.as_deref(), Some("auth,auth-int"));
+        assert_eq!(ch.opaque.as_deref(), Some("op"));
+        assert!(!ch.stale);
+        assert!(super::digest::parse_challenge("Basic realm=\"x\"").is_none());
+
+        // No qop: RFC 2069 style response = MD5(HA1:nonce:HA2), and the
+        // header carries no qop/nc/cnonce fields (upstream behaviour).
+        let ch2 = super::digest::Challenge {
+            realm: "r".into(),
+            nonce: "n".into(),
+            ..Default::default()
+        };
+        let header = super::digest::authorization_header("u", "p", "GET", "/x", &ch2, "c").unwrap();
+        assert!(!header.contains("qop"), "{header}");
+        assert!(!header.contains("cnonce"), "{header}");
+    }
+
+    #[test]
+    fn digest_rejects_non_md5_algorithm() {
+        // Upstream rejects any algorithm other than MD5 (incl. SHA-256
+        // and MD5-sess).
+        for alg in ["SHA-256", "MD5-sess", "SHA-512"] {
+            let ch = super::digest::Challenge {
+                realm: "r".into(),
+                nonce: "n".into(),
+                algorithm: Some(alg.into()),
+                ..Default::default()
+            };
+            let err = super::digest::compute_response("u", "p", "GET", "/", &ch, "c")
+                .unwrap_err();
+            assert!(err.contains("Unsupported Digest algorithm"), "{err}");
+        }
+    }
+
+    // ---------------- AWSv4 ----------------
+
+    fn aws_docs_config() -> super::awsv4::AwsV4Config {
+        // The credentials used throughout the AWS SigV4 documentation and
+        // the official aws-sig-v4-test-suite.
+        super::awsv4::AwsV4Config {
+            access_key_id: "AKIDEXAMPLE".into(),
+            secret_access_key: "wJalrXUtnFEMI/K7MDENG+bPxRfiCYEXAMPLEKEY".into(),
+            service: "service".into(),
+            region: "us-east-1".into(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn awsv4_get_vanilla_test_suite_vector() {
+        // aws-sig-v4-test-suite/get-vanilla: GET / with host + x-amz-date.
+        let parts = super::awsv4::sign_request(
+            &aws_docs_config(),
+            "GET",
+            "https://example.amazonaws.com/",
+            &[],
+            b"",
+            "20150830T123600Z",
+        )
+        .unwrap();
+        assert_eq!(
+            parts.canonical_request,
+            "GET\n/\n\nhost:example.amazonaws.com\nx-amz-date:20150830T123600Z\n\nhost;x-amz-date\ne3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        );
+        assert_eq!(parts.credential_scope, "20150830/us-east-1/service/aws4_request");
+        assert_eq!(
+            parts.signature,
+            "5fa00fa31553b73ebf1942676e86291e8372ff2a2260956d9b8aae1d763fbf31"
+        );
+        assert!(parts.authorization.starts_with(
+            "AWS4-HMAC-SHA256 Credential=AKIDEXAMPLE/20150830/us-east-1/service/aws4_request, SignedHeaders=host;x-amz-date, Signature=5fa00fa3"
+        ));
+    }
+
+    #[test]
+    fn awsv4_get_vanilla_query_order_key_case_vector() {
+        // aws-sig-v4-test-suite/get-vanilla-query-order-key-case:
+        // query pairs are sorted in the canonical request.
+        let parts = super::awsv4::sign_request(
+            &aws_docs_config(),
+            "GET",
+            "https://example.amazonaws.com/?Param2=value2&Param1=value1",
+            &[],
+            b"",
+            "20150830T123600Z",
+        )
+        .unwrap();
+        assert_eq!(
+            parts.signature,
+            "b97d918cfa904a5beff61c982a1b6f458b799221646efd99d3219ec94cdf2500"
+        );
+    }
+
+    #[test]
+    fn awsv4_aws_docs_iam_list_users_example() {
+        // The worked example in the AWS SigV4 documentation ("Examples of
+        // the complete version 4 signing process"): IAM ListUsers. Its
+        // signed header set is content-type;host;x-amz-date.
+        let cfg = super::awsv4::AwsV4Config {
+            service: "iam".into(),
+            ..aws_docs_config()
+        };
+        let headers = vec![(
+            "content-type".to_string(),
+            "application/x-www-form-urlencoded; charset=utf-8".to_string(),
+        )];
+        let parts = super::awsv4::sign_request(
+            &cfg,
+            "GET",
+            "https://iam.amazonaws.com/?Action=ListUsers&Version=2010-05-08",
+            &headers,
+            b"",
+            "20150830T123600Z",
+        )
+        .unwrap();
+        assert_eq!(
+            parts.signature,
+            "5d672d79c15b13162d9279b0855cfba6789a8edb4c82c400e06b5924a6f2b5d7"
+        );
+    }
+
+    #[test]
+    fn awsv4_session_token_adds_signed_header() {
+        let mut cfg = aws_docs_config();
+        cfg.session_token = Some("tok123".into());
+        let parts = super::awsv4::sign_request(
+            &cfg,
+            "GET",
+            "https://example.amazonaws.com/",
+            &[],
+            b"",
+            "20150830T123600Z",
+        )
+        .unwrap();
+        assert!(parts.signed_headers.contains("x-amz-security-token"), "{}", parts.signed_headers);
+        assert!(parts
+            .added_headers
+            .iter()
+            .any(|(k, v)| k == "x-amz-security-token" && v == "tok123"));
     }
 }

@@ -8,7 +8,7 @@
 use crate::assert::{
     eval_var_expr, jsvalue_to_value, run_assertions, AssertionResult, RequestInfo, ResponseInfo,
 };
-use crate::auth_ext::{edgegrid, ntlm, oauth1, oauth2, wsse};
+use crate::auth_ext::{awsv4, digest, edgegrid, ntlm, oauth1, oauth2, wsse};
 use crate::bru::{Pair, RequestItem, RootData};
 use crate::collection::Collection;
 use crate::interp::{interpolate_json, value_to_string, VarContext};
@@ -865,6 +865,25 @@ fn oauth1_config(auth: &crate::bru::AuthConfig, ctx: &VarContext) -> oauth1::OAu
             .and_then(|m| m.get("include_body_hash"))
             .map(|v| v == "true")
             .unwrap_or(false),
+    }
+}
+
+/// Build the AWSv4 config from the `auth:awsv4` block (camelCase keys
+/// in the .bru file; snake_case accepted as a fallback).
+fn awsv4_config(auth: &crate::bru::AuthConfig, ctx: &VarContext) -> awsv4::AwsV4Config {
+    let raw = auth.raw.get("awsv4");
+    let get = |camel: &str, snake: &str| -> Option<String> {
+        raw.and_then(|m| m.get(camel).or_else(|| m.get(snake)))
+            .map(|v| ctx.interpolate(v))
+            .filter(|s| !s.is_empty())
+    };
+    awsv4::AwsV4Config {
+        access_key_id: get("accessKeyId", "access_key_id").unwrap_or_default(),
+        secret_access_key: get("secretAccessKey", "secret_access_key").unwrap_or_default(),
+        session_token: get("sessionToken", "session_token"),
+        service: get("service", "service").unwrap_or_default(),
+        region: get("region", "region").unwrap_or_default(),
+        profile_name: get("profileName", "profile_name"),
     }
 }
 
@@ -1986,6 +2005,7 @@ impl<'a> Executor<'a> {
         // Auth dispatch. Failures in oauth1/oauth2/edgegrid setup are
         // request errors in the original (the request is not sent).
         let mut ntlm_creds: Option<(String, String, String)> = None;
+        let mut digest_creds: Option<(String, String)> = None;
         match auth.mode.as_str() {
             "basic" => {
                 if let Some((u, p)) = &auth.basic {
@@ -2016,6 +2036,64 @@ impl<'a> Executor<'a> {
                         "X-WSSE",
                         wsse::wsse_header_now(&ctx.interpolate(u), &ctx.interpolate(p)),
                     );
+                }
+            }
+            "digest" => {
+                // prepare-request.js only attaches digestConfig; the
+                // challenge/response itself happens after a 401 (see the
+                // digest retry below). Missing fields disable it upstream
+                // with a warning.
+                if let Some((u, p)) = &auth.digest {
+                    let (u, p) = (ctx.interpolate(u), ctx.interpolate(p));
+                    if u.trim().is_empty() || p.trim().is_empty() {
+                        eprintln!(
+                            "[bru-rs] warning: Required Digest Auth fields (username/password) are not present: {rel}"
+                        );
+                    } else {
+                        digest_creds = Some((u, p));
+                    }
+                }
+            }
+            "awsv4" => {
+                let cfg = awsv4::resolve_credentials(&awsv4_config(&auth, &ctx));
+                if cfg.access_key_id.trim().is_empty() || cfg.secret_access_key.trim().is_empty() {
+                    // awsv4auth-helper: no interceptor is installed and
+                    // the request goes out unsigned.
+                    eprintln!("[bru-rs] warning: Required Auth Fields are not present: {rel}");
+                } else {
+                    let body_for_sign: Vec<u8> = if let Some(b) = &body_bytes {
+                        b.clone()
+                    } else if let Some(pairs) = &body_form {
+                        pairs
+                            .iter()
+                            .map(|(k, v)| format!("{}={}", form_encode(k), form_encode(v)))
+                            .collect::<Vec<_>>()
+                            .join("&")
+                            .into_bytes()
+                    } else {
+                        Vec::new()
+                    };
+                    match awsv4::sign_request(
+                        &cfg,
+                        &raw_method,
+                        &url.to_string(),
+                        &headers,
+                        &body_for_sign,
+                        &awsv4::amz_date_now(),
+                    ) {
+                        Ok(parts) => {
+                            for (k, v) in &parts.added_headers {
+                                set_header(&mut headers, k, v.clone());
+                            }
+                            set_header(&mut headers, "Authorization", parts.authorization.clone());
+                        }
+                        Err(e) => {
+                            println!("{} ({})", strip_extension(&rel), e);
+                            result.error = Some(e);
+                            result.run_duration = started.elapsed().as_secs_f64();
+                            return result;
+                        }
+                    }
                 }
             }
             "ntlm" => {
@@ -2256,6 +2334,61 @@ impl<'a> Executor<'a> {
                 ) {
                     if let Some(final_resp) = handshake {
                         response = Ok(final_resp);
+                    }
+                }
+            }
+        }
+        // Digest challenge/response (digestauth-helper.js): on a 401
+        // carrying a Digest challenge, and only when the request did not
+        // already carry an Authorization header, retry exactly once with
+        // the computed Authorization: Digest header. Multipart bodies
+        // cannot be replayed, so they are not retried.
+        if let (Some((duser, dpass)), true) = (&digest_creds, replayable) {
+            let challenge = response.as_ref().ok().and_then(|r| {
+                if r.status().as_u16() != 401 {
+                    return None;
+                }
+                if headers.iter().any(|(n, _)| n.eq_ignore_ascii_case("authorization")) {
+                    return None;
+                }
+                let values: Vec<String> = r
+                    .headers()
+                    .get_all("www-authenticate")
+                    .iter()
+                    .filter_map(|v| v.to_str().ok().map(|s| s.to_string()))
+                    .collect();
+                digest::find_challenge(values.iter().map(|s| s.as_str()))
+            });
+            if let Some(challenge) = challenge {
+                let uri = {
+                    let mut u = url.path().to_string();
+                    if let Some(q) = url.query() {
+                        u.push('?');
+                        u.push_str(q);
+                    }
+                    if u.is_empty() {
+                        u.push('/');
+                    }
+                    u
+                };
+                match digest::authorization_header(
+                    duser,
+                    dpass,
+                    &raw_method,
+                    &uri,
+                    &challenge,
+                    &digest::generate_cnonce(),
+                ) {
+                    Ok(auth_value) => {
+                        if let Ok(retry) = send_once(Some(&auth_value)) {
+                            response = Ok(retry);
+                        }
+                    }
+                    Err(e) => {
+                        // Upstream rejects the 401 in this case (e.g. an
+                        // unsupported algorithm); the 401 response stands
+                        // as the result and the failure is only logged.
+                        eprintln!("[bru-rs] warning: digest auth failed: {e}: {rel}");
                     }
                 }
             }

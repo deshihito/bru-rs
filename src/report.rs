@@ -234,6 +234,134 @@ pub fn make_json_report(summary: &Summary, results: &[RunResult]) -> String {
     serde_json::to_string_pretty(&Value::Object(obj)).unwrap_or_default()
 }
 
+fn html_escape(s: &str) -> String {
+    s.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+}
+
+/// HTML reporter — functionally equivalent to the original's
+/// (bruno-cli/src/reporters/html.js -> @usebruno/common's
+/// generateHtmlReport over reports/html/template.ts): a single HTML
+/// file carrying the run summary and one entry per request with its
+/// request/response/assertion/test details. Differences from the
+/// original (see SPEC §8.4): the original is a Vue SPA loaded from a
+/// CDN with the results embedded as base64 JSON; this version renders
+/// the same information as static HTML with no external resources and
+/// embeds the JSON report in a machine-readable script block.
+pub fn make_html_report(summary: &Summary, results: &[RunResult]) -> String {
+    let duration = (results.iter().map(|r| r.run_duration).sum::<f64>() * 1000.0).round() as i64;
+    let total_tests = summary.total_tests + summary.total_pre_request_tests + summary.total_post_response_tests;
+    let passed_tests =
+        summary.passed_tests + summary.passed_pre_request_tests + summary.passed_post_response_tests;
+    let status = if summary.has_failures() { "FAIL" } else { "PASS" };
+    let mut out = String::new();
+    out.push_str("<!DOCTYPE html>\n<html lang=\"en\">\n<head>\n<meta charset=\"utf-8\" />\n");
+    out.push_str("<title>Bruno Run Report</title>\n<style>\n");
+    out.push_str("body{font-family:sans-serif;margin:2em}table{border-collapse:collapse}td,th{border:1px solid #ccc;padding:4px 10px;text-align:left}.pass{color:green}.fail,.error{color:red}.skipped{color:#888}pre{background:#f6f6f6;padding:8px;overflow:auto}\n");
+    out.push_str("</style>\n</head>\n<body>\n<h1>Bruno Run Report</h1>\n");
+    out.push_str("<h2>Execution Summary</h2>\n<table>\n");
+    out.push_str("<tr><th>Metric</th><th>Result</th></tr>\n");
+    out.push_str(&format!("<tr><td>Status</td><td>{status}</td></tr>\n"));
+    out.push_str(&format!(
+        "<tr><td>Requests</td><td>{}</td></tr>\n",
+        html_escape(&requests_cell(summary))
+    ));
+    out.push_str(&format!("<tr><td>Tests</td><td>{passed_tests}/{total_tests}</td></tr>\n"));
+    out.push_str(&format!(
+        "<tr><td>Assertions</td><td>{}/{}</td></tr>\n",
+        summary.passed_assertions, summary.total_assertions
+    ));
+    out.push_str(&format!("<tr><td>Duration (ms)</td><td>{duration}</td></tr>\n"));
+    out.push_str("</table>\n<h2>Requests</h2>\n");
+    for r in results {
+        let heading = format!(
+            "{} {} ({})",
+            r.req_method.as_deref().unwrap_or(""),
+            if r.name.is_empty() { crate::runner::strip_extension(&r.path) } else { r.name.clone() },
+            r.path
+        );
+        out.push_str(&format!(
+            "<section class=\"{}\">\n<h3>{}</h3>\n",
+            html_escape(&r.status),
+            html_escape(&heading)
+        ));
+        let status_line = match &r.resp_status_text {
+            Some(t) => format!("{} {}", r.resp_status, t),
+            None => r.resp_status.to_string(),
+        };
+        out.push_str(&format!(
+            "<p>Status: <span class=\"{}\">{}</span> - {} ms</p>\n",
+            html_escape(&r.status),
+            html_escape(&status_line),
+            r.response_time
+        ));
+        if let Some(url) = &r.req_url {
+            out.push_str(&format!("<p>URL: {}</p>\n", html_escape(url)));
+        }
+        if let Some(err) = &r.error {
+            out.push_str(&format!("<p class=\"error\">Error: {}</p>\n", html_escape(err)));
+        }
+        if !r.assertion_results.is_empty() {
+            out.push_str("<h4>Assertions</h4>\n<ul>\n");
+            for a in &r.assertion_results {
+                out.push_str(&format!(
+                    "<li class=\"{}\">{} {} ({}){}</li>\n",
+                    html_escape(&a.status),
+                    html_escape(&a.lhs_expr),
+                    html_escape(&a.rhs_expr),
+                    html_escape(&a.status),
+                    a.error.as_deref().map(|e| format!(": {}", html_escape(e))).unwrap_or_default()
+                ));
+            }
+            out.push_str("</ul>\n");
+        }
+        let all_tests: Vec<&crate::runner::TestResultEntry> = r
+            .pre_request_test_results
+            .iter()
+            .chain(r.test_results.iter())
+            .chain(r.post_response_test_results.iter())
+            .collect();
+        if !all_tests.is_empty() {
+            out.push_str("<h4>Tests</h4>\n<ul>\n");
+            for t in all_tests {
+                out.push_str(&format!(
+                    "<li class=\"{}\">{} ({}){}</li>\n",
+                    html_escape(&t.status),
+                    html_escape(&t.description),
+                    html_escape(&t.status),
+                    t.error.as_deref().map(|e| format!(": {}", html_escape(e))).unwrap_or_default()
+                ));
+            }
+            out.push_str("</ul>\n");
+        }
+        if let Some(data) = &r.req_data {
+            if !data.is_null() {
+                out.push_str(&format!(
+                    "<h4>Request Body</h4>\n<pre>{}</pre>\n",
+                    html_escape(&data.to_string())
+                ));
+            }
+        }
+        if !r.resp_data.is_null() {
+            out.push_str(&format!(
+                "<h4>Response Body</h4>\n<pre>{}</pre>\n",
+                html_escape(&r.resp_data.to_string())
+            ));
+        }
+        out.push_str("</section>\n");
+    }
+    // Machine-readable copy of the full JSON report (the original
+    // embeds the same data as base64 JSON for its SPA).
+    let json = make_json_report(summary, results).replace("</script>", "<\\/script>");
+    out.push_str(&format!(
+        "<script type=\"application/json\" id=\"bru-run-results\">{json}</script>\n"
+    ));
+    out.push_str("</body>\n</html>\n");
+    out
+}
+
 fn xml_escape(s: &str) -> String {
     s.replace('&', "&amp;")
         .replace('<', "&lt;")
