@@ -1,6 +1,13 @@
-# bru-rs
+<br />
+<img src="assets/wordmark.svg" width="300" alt="bru-rs" />
 
-A Rust implementation of the Bruno CLI collection runner (`bru run`).
+### bru-rs - A Rust implementation of the Bruno CLI collection runner (`bru run`).
+
+[![CI](https://github.com/deshihito/bru-rs/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/deshihito/bru-rs/actions/workflows/ci.yml)
+[![License: MIT](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
+
+**English**
+| [日本語](README.ja.md)
 
 Bruno is an open-source API client that stores collections as plain-text
 `.bru` files: https://github.com/usebruno/bruno
@@ -11,7 +18,63 @@ Compatibility was verified against the original CLI and against the
 Bruno source tree; the full specification and the list of known
 differences are in `docs/SPEC.md`.
 
-## Implemented
+bru-rs implements the Bruno CLI only. The Bruno desktop application
+(GUI) is not included.
+
+## Table of Contents
+
+- [Installation](#installation)
+- [Usage](#usage)
+- [Features](#features)
+  - [Implemented](#implemented)
+  - [Not implemented](#not-implemented)
+- [Benchmark](#benchmark)
+- [Documentation](#documentation)
+- [Contribute](#contribute)
+- [License](#license)
+
+## Installation
+
+Requires a Rust toolchain.
+
+Build from source:
+
+```
+cargo build --release
+```
+
+The binary is written to `target/release/bru`.
+
+Or install into the Cargo bin directory:
+
+```
+cargo install --path .
+```
+
+## Usage
+
+Run collections from the directory that contains them:
+
+```sh
+# Run every request in the collection, recursively
+bru run -r
+
+# Run a single request
+bru run get-users.bru
+
+# Run a folder against a specific environment
+bru run users --env local
+
+# Write a JSON report
+bru run -r -o report.json -f json
+```
+
+`bru run --help` prints the full list of options. Exit codes match the
+original CLI.
+
+## Features
+
+### Implemented
 
 - `bru run` with the options of the original CLI (recursive runs,
   `--env`, `--env-file`, `--env-var`, `--bail`, `--tests-only`,
@@ -39,7 +102,7 @@ differences are in `docs/SPEC.md`.
   certificates (mTLS, PEM and PKCS#12), HTTP/2, redirects, timeouts
 - Reporters: console, JSON, JUnit, HTML; exit codes match the original
 
-## Not implemented
+### Not implemented
 
 - `bru import` and `bru docs`: print a "not implemented" message and
   exit with code 255. Both depend on the `@usebruno/converters`
@@ -87,13 +150,22 @@ echo server. Full method and notes: `BENCHMARK.md`.
 Result equivalence was checked before timing: exit codes, per-request
 results, and assertion results were identical for both collections.
 
-## Build
+## Documentation
+
+- `docs/SPEC.md` - specification and list of differences from the
+  original CLI
+- `docs/JS-ENGINE.md` - JavaScript runtime notes
+- `BENCHMARK.md` - benchmark method and notes
+
+## Contribute
+
+Issues and pull requests are accepted at
+https://github.com/deshihito/bru-rs. Run the test suite before
+submitting a change:
 
 ```
-cargo build --release
+cargo test
 ```
-
-The binary is written to `target/release/bru`.
 
 ## License
 
