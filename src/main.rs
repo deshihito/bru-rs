@@ -14,7 +14,10 @@ use bru::parse_env_file;
 use collection::{effective_tags, get_call_stack, load_collection, LoadError};
 use interp::VarContext;
 use report::{make_json_report, make_junit_report, print_run_summary};
-use runner::{skipped_file_result, skipped_result, Executor, GlobalOptions, RunResult};
+use runner::{
+    skipped_file_result, skipped_result, ClientCertConfig, Executor, GlobalOptions,
+    HttpVersionMode, RunResult,
+};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -56,6 +59,9 @@ struct RunArgs {
     sandbox: Option<String>,
     verbose: bool,
     noproxy: bool,
+    http_version: Option<String>,
+    http2: bool,
+    client_cert_config: Option<String>,
 }
 
 fn print_usage() {
@@ -87,6 +93,13 @@ fn print_run_help() {
     println!("  --tags <a,b>            Tags to include in the run");
     println!("  --exclude-tags <a,b>    Tags to exclude from the run");
     println!("  --sandbox <mode>        Accepted for compatibility; JS is not executed by bru-rs");
+    println!("  --disable-cookies       Disable automatic cookie saving/sending");
+    println!("  --noproxy               Disable all proxy settings (collection and system)");
+    println!("  --ignore-truststore     With --cacert, use only the custom CA (ignore default truststore)");
+    println!("  --http-version <mode>   HTTP version: http1 (default), http2 (forced) or auto (ALPN)");
+    println!("  --http2                 Shorthand for --http-version http2");
+    println!("  --client-cert-config <path>  JSON file with client certificates to add");
+    println!("  --verbose               Verbose request/response logging");
 }
 
 fn parse_run_args(args: &[String]) -> Result<RunArgs, String> {
@@ -138,13 +151,16 @@ fn parse_run_args(args: &[String]) -> Result<RunArgs, String> {
             "--sandbox" => out.sandbox = Some(take_value(&mut i)?),
             "--verbose" => out.verbose = true,
             "--noproxy" => out.noproxy = true,
+            "--http-version" => out.http_version = Some(take_value(&mut i)?),
+            "--http2" => out.http2 = true,
+            "--client-cert-config" => out.client_cert_config = Some(take_value(&mut i)?),
             // Accepted but not applicable to the Rust implementation:
-            "--global-env" | "--global-env-var" | "--workspace-path" | "--client-cert-config"
-            | "--http-version" | "--reporter-skip-headers" => {
+            "--global-env" | "--global-env-var" | "--workspace-path"
+            | "--reporter-skip-headers" => {
                 let _ = take_value(&mut i)?;
                 eprintln!("[bru-rs] note: option {flag} is not supported in v1 and was ignored");
             }
-            "--http2" | "--cache-modules" | "--experimental-cache-modules"
+            "--cache-modules" | "--experimental-cache-modules"
             | "--reporter-skip-all-headers" | "--reporter-skip-request-body"
             | "--reporter-skip-response-body" | "--reporter-skip-body" | "--cache-ssl-session" => {
                 eprintln!("[bru-rs] note: option {flag} is not supported in v1 and was ignored");
@@ -354,20 +370,77 @@ fn run_command(args: &[String]) -> ExitCode {
         );
     }
 
+    // --client-cert-config: JSON file {enabled, certs:[...]} whose certs are
+    // appended to bruno.json's clientCertificates (run.js). Missing file
+    // exits 5, invalid JSON exits 10, as in the original.
+    let mut cli_client_certs: Vec<ClientCertConfig> = Vec::new();
+    if let Some(cfg_path) = &opts.client_cert_config {
+        let path = cwd.join(cfg_path);
+        if !path.exists() {
+            return fail(
+                &format!("Client Certificate Config file \"{cfg_path}\" does not exist."),
+                EXIT_FILE_NOT_FOUND,
+            );
+        }
+        let content = match std::fs::read_to_string(&path) {
+            Ok(c) => c,
+            Err(e) => return fail(&format!("Unexpected error: {e}"), EXIT_GENERIC),
+        };
+        let parsed: Result<serde_json::Value, _> = serde_json::from_str(&content);
+        match parsed {
+            Ok(v) => {
+                let enabled = v.get("enabled").and_then(|e| e.as_bool()).unwrap_or(false);
+                if enabled {
+                    if let Some(certs) = v.get("certs").and_then(|c| c.as_array()) {
+                        cli_client_certs =
+                            certs.iter().filter_map(ClientCertConfig::from_json).collect();
+                        println!("Client certificates has been added");
+                    }
+                }
+            }
+            Err(e) => {
+                return fail(
+                    &format!("Failed to parse Client Certificate Config JSON: {e}"),
+                    EXIT_INVALID_FILE,
+                );
+            }
+        }
+    }
+
+    // --http2 is shorthand for --http-version http2 (run.js)
+    let http_version = if opts.http2 {
+        Some(HttpVersionMode::Http2)
+    } else if let Some(v) = &opts.http_version {
+        match HttpVersionMode::parse(v) {
+            Some(m) => Some(m),
+            None => {
+                eprintln!("[bru-rs] note: unknown --http-version '{v}'; falling back to collection/default");
+                None
+            }
+        }
+    } else {
+        None
+    };
+
     let base_ctx = VarContext {
         env_vars,
         process_env,
         ..Default::default()
     };
-    let mut executor = Executor {
-        collection: &collection,
+    let mut executor = Executor::new(
+        &collection,
         base_ctx,
-        options: GlobalOptions {
+        GlobalOptions {
             insecure: opts.insecure,
             cacert: opts.cacert.as_ref().map(|c| cwd.join(c)),
+            ignore_truststore: opts.ignore_truststore,
+            disable_cookies: opts.disable_cookies,
+            noproxy: opts.noproxy,
+            verbose: opts.verbose,
+            http_version,
+            client_certs: cli_client_certs,
         },
-        uid_counter: 0,
-    };
+    );
 
     let mut results: Vec<RunResult> = Vec::new();
     let delay_ms = opts.delay.filter(|d| !d.is_nan() && *d > 0.0);

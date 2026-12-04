@@ -1,0 +1,22 @@
+meta {
+  name: GraphQL Meta Type
+  type: graphql
+  seq: 23
+}
+
+post {
+  url: {{baseUrl}}/echo
+  body: graphql
+  auth: none
+}
+
+body:graphql {
+  {
+    ping
+  }
+}
+
+assert {
+  res.status: eq 200
+  res.body.body.query: contains ping
+}

@@ -163,6 +163,20 @@ item = {
 5. **フォーム値の型。** form-urlencoded の値は文字列として扱われ、`res.body.form.count: eq 3`（数値）は本家・bru-rs ともに fail する（chai の厳密等価 `expected '3' to equal 3`、文面まで一致）。
 6. GET/POST（JSON・フォーム）、headers、bearer/basic 認証、環境変数と `{{var}}` 補間、宣言的 assert の成功系・失敗系、`vars:post-response` の連鎖は、リクエスト毎の成否と assert 結果が本家と一致した。
 
+### 9.5 トランスポート層（2026-12-04 追加、根拠は ref-bruno ソース）
+
+実装: `src/runner.rs` の `Executor`（クライアントは設定署名ごとにキャッシュし Cookie jar を共有）。
+
+- **Cookie**: ref-bruno の jar はモジュール単位でプロセス全体に保持（`bruno-requests/src/cookies/index.ts` の tough-cookie jar、`run-single-request.js` の `saveCookies` / 送信前マージ）。bru-rs は run 全体で 1 つの reqwest jar を共有し、`--disable-cookies` で無効化。実測: Set-Cookie 2 件が次リクエストで `session=abc123; pref=dark` として送信される（`tests/fixtures/transport-collection` 20/21）。差異: 本家は手書き `Cookie` ヘッダーと jar を名前単位でマージする（jar 側が勝つ）が、reqwest は手書きヘッダーがある場合 jar を付けない。
+- **突き合わせ上の注意**: npm 公開の `@usebruno/cli@1.16.0` は ref-bruno（bruno-cli package.json も 1.16.0）より古いコードで、Cookie 実装自体を持たない（実測で Cookie を送信しないことを確認）。Cookie の正は ref-bruno ソースとし、npm 版とは意図的に異なる。GraphQL は npm 版と完全一致（22/23 の assert が本家でも全 pass）。
+- **プロキシ**: bruno.json `proxy`（旧形式 `enabled/protocol/hostname/port/auth/bypassProxy` と新形式 `{disabled, inherit, config}` の両対応、`transformProxyConfig` 準拠）。`enabled:true` はコレクション設定、`false` は無効、`'global'`/inherit はシステムプロキシ（環境変数 `http_proxy||HTTP_PROXY||all_proxy||ALL_PROXY` 等、OS 検出は対象外）。`--noproxy` は全て無効化。bypass は proxy-from-env 意味論。実測: ローカルプロキシ経由（X-Proxied 付与）・`--noproxy`・bypassProxy を統合テストで確認。
+- **mTLS**: bruno.json `clientCertificates.certs`（domain は `^https://` + domain の正規表現、`*` 可、無効化フラグ対応）と `--client-cert-config`（JSON `{enabled, certs}` を bruno.json 側へ追加、ファイル無しは終了コード 5、JSON 不正は 10）。cert/key は PEM 連結で `Identity::from_pem`、pfx は reqwest rustls に PKCS#12 パーサが無いため openssl CLI で PEM 変換してから構築（openssl が無い環境ではエラー表示して証明書なしで続行、本家の読み込み失敗時の挙動に合わせる）。実測: 自己署名 CA + クライアント認証必須 TLS サーバーで、証明書ありは 200・なしはハンドシェイク失敗を確認（統合テスト `mtls_client_certificate_is_presented`、pfx と --client-cert-config は手動実測）。
+- **HTTP/2**: `--http-version http1|http2|auto` と `--http2`（= http2）。優先順位は CLI > bruno.json `http.version` > http1（`resolveHttpVersion`）。http2 は reqwest の prior-knowledge（クリアテキストは h2c、本家の強制 http2 と同じく ALPN を経ない）、auto は ALPN ネゴシエーション（https のみ、失敗時 http/1.1）。差異: 本家 auto は ALPN プローブ結果を origin 単位で 10 分キャッシュするが reqwest は接続ごとにネゴシエーションする。本家 http1 は ALPN で h2 のみ提示された場合の扱い等、専用トランスポート（`bruno-requests/src/utils/http2/`）の細部は再現しない。
+- **リダイレクト**: settings の followRedirects（既定 true）/ maxRedirects（既定 5、負値・不正は 5、followRedirects=false で 0）を reqwest の Policy に配線済み。差異: 本家は cross-host リダイレクトでも Authorization を転送する設定（forwardAuthorizationHeader、既定 true）を持つが、reqwest は機密ヘッダーを落とすため再現しない。
+- **その他配線**: settings.encodeUrl（bruno-common の encodeUrl: パスは decode→encodeURIComponent、クエリは内容無差別に encodeURIComponent で二重エンコードあり、`#` はデータ扱い）、settings.timeout（0 は無制限）、スキーム無し URL への `http://` 補完、`--ignore-truststore`（--cacert と併用時に組み込みルートを無効化）、`--verbose`（リクエスト/レスポンスのヘッダーを stderr に出力）。
+- **GraphQL**: `body:graphql` + `body:graphql:vars` を `{query, variables}` で送信。vars 無しは `variables: {}`（本家 prepare-request の既定 `'{}'`）、補間後の JSON パース失敗は本家同様リクエストエラー（`Failed to parse GraphQL variables: ...`）。meta.type が graphql のリクエストも対象。
+- **ファイル送信**: `body:file` の `@file` 解決（コレクションルート相対）と `@contentType` のヘッダー反映（本家は file エントリの contentType を無条件に設定）、multipart の `@file(...)` パートの実ファイル送信と `@contentType` 反映、テキストパートの contentType も反映。
+
 ### 9.4 突き合わせで見つけて直した実装側の不具合
 
 7. **辞書ブロックの誤判定。** パーサが `body:` 前缀のブロックを一律テキストブロックとして扱い、`body:form-urlencoded` / `body:multipart-form`（辞書ブロック）のペアが読めず、フォームボディが空で送信されていた。テキストブロックを文法どおりの列挙（body, body:json, body:text, body:xml, body:sparql, body:graphql, body:graphql:vars 等）に修正した。

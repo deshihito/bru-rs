@@ -1,0 +1,17 @@
+meta {
+  name: Cookie Echo
+  type: http
+  seq: 21
+}
+
+get {
+  url: {{baseUrl}}/echo
+  body: none
+  auth: none
+}
+
+assert {
+  res.status: eq 200
+  res.body.headers.cookie: contains session=abc123
+  res.body.headers.cookie: contains pref=dark
+}

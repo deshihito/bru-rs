@@ -29,6 +29,9 @@ pub enum FolderItem {
 pub struct Collection {
     pub root_path: PathBuf,
     pub name: String,
+    /// Raw parsed bruno.json (proxy / clientCertificates / http.version
+    /// are read from here by the transport layer).
+    pub bruno_config: serde_json::Value,
     pub root: Option<RootData>,
     pub items: Vec<FolderItem>,
     pub skipped_files: Vec<(PathBuf, String)>,
@@ -180,6 +183,7 @@ pub fn load_collection(root: &Path) -> Result<Collection, LoadError> {
     Ok(Collection {
         root_path: root.to_path_buf(),
         name,
+        bruno_config: config,
         root: root_data,
         items,
         skipped_files: skipped,

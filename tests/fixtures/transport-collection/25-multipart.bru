@@ -1,0 +1,26 @@
+meta {
+  name: Multipart File
+  type: http
+  seq: 25
+}
+
+post {
+  url: {{baseUrl}}/echo
+  body: multipartForm
+  auth: none
+}
+
+body:multipart-form {
+  note: hello-{{who}}
+  upload: @file(payload.txt) @contentType(text/plain)
+}
+
+assert {
+  res.status: eq 200
+  res.body.parts.0.name: eq note
+  res.body.parts.0.content: eq hello-world
+  res.body.parts.1.name: eq upload
+  res.body.parts.1.filename: eq payload.txt
+  res.body.parts.1.content: eq file-body-payload-123
+  res.body.parts.1.contentType: eq text/plain
+}

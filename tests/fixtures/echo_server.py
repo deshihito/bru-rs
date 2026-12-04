@@ -56,6 +56,36 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/token":
             self._send_json(200, {"token": "chained-value-123", "user": {"id": 7}})
             return
+        if path == "/set-cookie":
+            data = json.dumps({"ok": True}).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Set-Cookie", "session=abc123; Path=/")
+            self.send_header("Set-Cookie", "pref=dark; Path=/")
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+            return
+        if path == "/redirect-to":
+            target = parse_qs(parsed.query).get("to", ["/echo"])[0]
+            self.send_response(302)
+            self.send_header("Location", target)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return
+        if path.startswith("/chain/"):
+            try:
+                n = int(path.rsplit("/", 1)[1])
+            except ValueError:
+                n = 0
+            if n > 0:
+                self.send_response(302)
+                self.send_header("Location", f"/chain/{n - 1}")
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+            else:
+                self._send_json(200, {"done": True})
+            return
         if path == "/echo" or path.startswith("/echo/"):
             body = None
             if raw:
@@ -69,6 +99,31 @@ class Handler(BaseHTTPRequestHandler):
             if raw and "application/x-www-form-urlencoded" in ctype:
                 qs = parse_qs(raw.decode("utf-8", "replace"))
                 form = {k: v[0] if len(v) == 1 else v for k, v in qs.items()}
+            parts = None
+            if raw and "multipart/form-data" in ctype and "boundary=" in ctype:
+                boundary = ctype.split("boundary=", 1)[1].strip().encode()
+                parts = []
+                for segment in raw.split(b"--" + boundary):
+                    segment = segment.strip(b"\r\n")
+                    if not segment or segment == b"--":
+                        continue
+                    if segment.endswith(b"--"):
+                        segment = segment[:-2].strip(b"\r\n")
+                    head, _, content = segment.partition(b"\r\n\r\n")
+                    part = {"name": None, "filename": None, "contentType": None,
+                            "content": content.decode("utf-8", "replace")}
+                    for line in head.decode("utf-8", "replace").split("\r\n"):
+                        low = line.lower()
+                        if low.startswith("content-disposition:"):
+                            for token in line.split(";"):
+                                token = token.strip()
+                                if token.startswith("name="):
+                                    part["name"] = token[6:-1] if token.endswith('"') else token[5:]
+                                elif token.startswith("filename="):
+                                    part["filename"] = token[10:-1] if token.endswith('"') else token[9:]
+                        elif low.startswith("content-type:"):
+                            part["contentType"] = line.split(":", 1)[1].strip()
+                    parts.append(part)
             query = {k: v[0] if len(v) == 1 else v for k, v in parse_qs(parsed.query).items()}
             self._send_json(200, {
                 "method": self.command,
@@ -77,6 +132,7 @@ class Handler(BaseHTTPRequestHandler):
                 "headers": headers,
                 "body": body,
                 "form": form,
+                "parts": parts,
             })
             return
         self._send_json(404, {"error": "not found"})

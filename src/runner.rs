@@ -16,10 +16,337 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
+/// HTTP version mode (bruno-common/src/http-version.ts HttpVersionMode).
+/// CLI `--http-version` / `--http2` wins; otherwise the collection's
+/// bruno.json `http.version`; otherwise http1 (resolveHttpVersion in
+/// bruno-requests/src/utils/http2/resolve-http-version.ts).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum HttpVersionMode {
+    #[default]
+    Http1,
+    Http2,
+    Auto,
+}
+
+impl HttpVersionMode {
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "http1" => Some(Self::Http1),
+            "http2" => Some(Self::Http2),
+            "auto" => Some(Self::Auto),
+            _ => None,
+        }
+    }
+}
+
+/// One entry of `clientCertificates.certs` (bruno.json or the JSON file
+/// given to `--client-cert-config`).
+#[derive(Debug, Clone, Default)]
+pub struct ClientCertConfig {
+    pub domain: String,
+    pub cert_type: String, // cert | pfx
+    pub disabled: bool,
+    pub cert_file_path: Option<String>,
+    pub key_file_path: Option<String>,
+    pub pfx_file_path: Option<String>,
+    pub passphrase: Option<String>,
+}
+
+impl ClientCertConfig {
+    pub fn from_json(v: &Value) -> Option<Self> {
+        let domain = v.get("domain")?.as_str()?.to_string();
+        let s = |k: &str| v.get(k).and_then(|x| x.as_str()).map(|x| x.to_string());
+        Some(Self {
+            domain,
+            cert_type: s("type").unwrap_or_else(|| "cert".to_string()),
+            disabled: v.get("disabled").and_then(|x| x.as_bool()).unwrap_or(false),
+            cert_file_path: s("certFilePath"),
+            key_file_path: s("keyFilePath"),
+            pfx_file_path: s("pfxFilePath"),
+            passphrase: s("passphrase"),
+        })
+    }
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct GlobalOptions {
     pub insecure: bool,
     pub cacert: Option<PathBuf>,
+    pub ignore_truststore: bool,
+    pub disable_cookies: bool,
+    pub noproxy: bool,
+    pub verbose: bool,
+    /// CLI --http-version / --http2 (None = fall back to bruno.json).
+    pub http_version: Option<HttpVersionMode>,
+    /// Certs from --client-cert-config, appended after bruno.json certs
+    /// (run.js pushes them onto brunoConfig.clientCertificates.certs).
+    pub client_certs: Vec<ClientCertConfig>,
+}
+
+/// System proxy from environment variables, mirroring
+/// SystemProxyResolver.getEnvironmentVariables (bruno-requests/src/
+/// network/system-proxy/index.ts): http_proxy || HTTP_PROXY || all_proxy
+/// || ALL_PROXY (same chain for https), no_proxy || NO_PROXY. OS-level
+/// detection (gsettings / scutil / registry) is out of scope.
+#[derive(Debug, Clone, Default)]
+pub struct SystemProxy {
+    pub http_proxy: Option<String>,
+    pub https_proxy: Option<String>,
+    pub no_proxy: Option<String>,
+}
+
+fn normalize_proxy_url(raw: &str) -> Option<String> {
+    let raw = raw.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    if raw.contains("://") {
+        Some(raw.to_string())
+    } else {
+        Some(format!("http://{raw}"))
+    }
+}
+
+pub fn system_proxy_from_env() -> SystemProxy {
+    let pick = |keys: &[&str]| keys.iter().find_map(|k| std::env::var(k).ok());
+    SystemProxy {
+        http_proxy: pick(&["http_proxy", "HTTP_PROXY", "all_proxy", "ALL_PROXY"])
+            .and_then(|v| normalize_proxy_url(&v)),
+        https_proxy: pick(&["https_proxy", "HTTPS_PROXY", "all_proxy", "ALL_PROXY"])
+            .and_then(|v| normalize_proxy_url(&v)),
+        no_proxy: pick(&["no_proxy", "NO_PROXY"]).filter(|v| !v.trim().is_empty()),
+    }
+}
+
+/// proxy-from-env bypass check, copied by the original into
+/// bruno-cli/src/utils/proxy-util.js (shouldUseProxy).
+fn should_use_proxy(url: &reqwest::Url, bypass: &str) -> bool {
+    if bypass.trim() == "*" {
+        return false;
+    }
+    if bypass.trim().is_empty() {
+        return true;
+    }
+    let hostname = match url.host_str() {
+        Some(h) => h.to_string(),
+        None => return false,
+    };
+    let default_port = match url.scheme() {
+        "http" | "ws" => 80,
+        "https" | "wss" => 443,
+        "ftp" => 21,
+        _ => 0,
+    };
+    let port = url.port().unwrap_or(default_port);
+    for entry in bypass.split(|c| c == ',' || c == ';' || c == ' ' || c == '\t' || c == '\n') {
+        let entry = entry.trim();
+        if entry.is_empty() {
+            continue;
+        }
+        let (entry_host, entry_port) = match entry.rsplit_once(':') {
+            Some((h, p)) if p.chars().all(|c| c.is_ascii_digit()) && !p.is_empty() => {
+                (h, p.parse::<u16>().unwrap_or(0))
+            }
+            _ => (entry, 0),
+        };
+        if entry_port != 0 && entry_port != port {
+            continue;
+        }
+        let entry_host = entry_host.strip_prefix('*').unwrap_or(entry_host);
+        if entry_host.starts_with('.') || !entry.starts_with(['.', '*']) {
+            // original: no leading wildcard char -> exact match only;
+            // leading '.'/'*' -> suffix match
+            if entry.starts_with(['.', '*']) {
+                if hostname.ends_with(entry_host) {
+                    return false;
+                }
+            } else if hostname == entry_host {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+/// Parsed collection proxy (bruno.json `proxy`), after transformProxyConfig
+/// (bruno-requests/src/utils/proxy-util.ts): old format {enabled, protocol,
+/// hostname, port, auth{enabled,username,password}, bypassProxy} and new
+/// format {disabled, inherit, config:{...}} are both normalized here.
+#[derive(Debug, Clone, Default)]
+struct CollectionProxy {
+    disabled: bool,
+    inherit: bool,
+    protocol: String,
+    hostname: String,
+    port: Option<serde_json::Value>,
+    auth_disabled: bool,
+    auth_username: String,
+    auth_password: String,
+    bypass_proxy: String,
+}
+
+fn parse_collection_proxy(cfg: &Value) -> CollectionProxy {
+    let mut out = CollectionProxy {
+        inherit: true,
+        protocol: "http".to_string(),
+        ..Default::default()
+    };
+    let Some(obj) = cfg.as_object() else { return out };
+    let fill = |out: &mut CollectionProxy, c: &Map<String, Value>| {
+        if let Some(p) = c.get("protocol").and_then(|v| v.as_str()) {
+            out.protocol = p.to_string();
+        }
+        if let Some(h) = c.get("hostname").and_then(|v| v.as_str()) {
+            out.hostname = h.to_string();
+        }
+        out.port = c.get("port").cloned().filter(|v| !v.is_null());
+        if let Some(auth) = c.get("auth").and_then(|v| v.as_object()) {
+            out.auth_disabled = auth.get("disabled").and_then(|v| v.as_bool()).unwrap_or(false)
+                || auth.get("enabled").and_then(|v| v.as_bool()).map(|e| !e).unwrap_or(false);
+            out.auth_username = auth.get("username").and_then(|v| v.as_str()).unwrap_or("").to_string();
+            out.auth_password = auth.get("password").and_then(|v| v.as_str()).unwrap_or("").to_string();
+        }
+        if let Some(b) = c.get("bypassProxy").and_then(|v| v.as_str()) {
+            out.bypass_proxy = b.to_string();
+        }
+    };
+    if obj.contains_key("enabled") {
+        // old format
+        fill(&mut out, obj);
+        match obj.get("enabled") {
+            Some(Value::Bool(true)) => {
+                out.disabled = false;
+                out.inherit = false;
+            }
+            Some(Value::Bool(false)) => {
+                out.disabled = true;
+                out.inherit = false;
+            }
+            Some(Value::String(s)) if s == "global" => {
+                out.disabled = false;
+                out.inherit = true;
+            }
+            _ => {}
+        }
+    } else if obj.contains_key("config") || obj.contains_key("inherit") || obj.contains_key("disabled") {
+        // new format
+        out.disabled = obj.get("disabled").and_then(|v| v.as_bool()).unwrap_or(false);
+        out.inherit = obj.get("inherit").and_then(|v| v.as_bool()).unwrap_or(true);
+        if let Some(c) = obj.get("config").and_then(|v| v.as_object()) {
+            fill(&mut out, c);
+        }
+    }
+    out
+}
+
+/// Percent-encode one component like JS encodeURIComponent.
+fn encode_uri_component(s: &str) -> String {
+    let mut out = String::new();
+    for b in s.bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'!' | b'~'
+            | b'*' | b'\'' | b'(' | b')' => out.push(b as char),
+            _ => out.push_str(&format!("%{b:02X}")),
+        }
+    }
+    out
+}
+
+fn percent_decode(s: &str) -> String {
+    let bytes = s.as_bytes();
+    let mut out: Vec<u8> = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            let hex = std::str::from_utf8(&bytes[i + 1..i + 3]).unwrap_or("");
+            if let Ok(v) = u8::from_str_radix(hex, 16) {
+                out.push(v);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// settings.encodeUrl: bruno-common encodeUrl — path segments are
+/// decode-then-encodeURIComponent per segment; query names/values are
+/// encodeURIComponent'd content-blind (pre-encoded input double-encodes);
+/// `#` is treated as data, not a fragment delimiter.
+pub fn encode_url(url: &str) -> String {
+    let (origin_and_path, query) = match url.find('?') {
+        Some(idx) => (&url[..idx], Some(&url[idx + 1..])),
+        None => (url, None),
+    };
+    // preserve scheme + authority verbatim
+    let (origin, path) = match origin_and_path.find("://") {
+        Some(idx) => {
+            let after = &origin_and_path[idx + 3..];
+            match after.find('/') {
+                Some(slash) => (
+                    origin_and_path[..idx + 3 + slash].to_string(),
+                    after[slash..].to_string(),
+                ),
+                None => (origin_and_path.to_string(), String::new()),
+            }
+        }
+        None => (String::new(), origin_and_path.to_string()),
+    };
+    let encoded_path = path
+        .split('/')
+        .map(|seg| encode_uri_component(&percent_decode(seg)))
+        .collect::<Vec<_>>()
+        .join("/");
+    let mut result = format!("{origin}{encoded_path}");
+    if let Some(query) = query {
+        let rebuilt: Vec<String> = query
+            .split('&')
+            .filter_map(|pair| {
+                if pair.is_empty() {
+                    return None;
+                }
+                match pair.split_once('=') {
+                    Some((name, value)) => {
+                        if name.is_empty() {
+                            None
+                        } else {
+                            Some(format!(
+                                "{}={}",
+                                encode_uri_component(name),
+                                encode_uri_component(value)
+                            ))
+                        }
+                    }
+                    None => Some(encode_uri_component(pair)),
+                }
+            })
+            .collect();
+        result = format!("{result}?{}", rebuilt.join("&"));
+    }
+    result
+}
+
+fn has_explicit_scheme(url: &str) -> bool {
+    // getExplicitScheme: scheme followed by "://" (localhost:8080 is not one)
+    match url.find("://") {
+        Some(idx) => {
+            let scheme = &url[..idx];
+            !scheme.is_empty()
+                && scheme
+                    .chars()
+                    .enumerate()
+                    .all(|(i, c)| {
+                        if i == 0 {
+                            c.is_ascii_alphabetic()
+                        } else {
+                            c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.')
+                        }
+                    })
+        }
+        None => false,
+    }
 }
 
 #[derive(Debug)]
@@ -206,6 +533,309 @@ pub struct Executor<'a> {
     pub base_ctx: VarContext,
     pub options: GlobalOptions,
     pub uid_counter: u64,
+    /// Shared cookie jar for the whole run (the original keeps one
+    /// module-level tough-cookie jar for the CLI process; see
+    /// bruno-requests/src/cookies/index.ts). None when --disable-cookies.
+    cookie_jar: Option<std::sync::Arc<reqwest::cookie::Jar>>,
+    system_proxy: SystemProxy,
+    /// Built clients cached by their transport configuration signature.
+    clients: HashMap<String, reqwest::blocking::Client>,
+}
+
+impl<'a> Executor<'a> {
+    pub fn new(collection: &'a Collection, base_ctx: VarContext, options: GlobalOptions) -> Self {
+        let cookie_jar = if options.disable_cookies {
+            None
+        } else {
+            Some(std::sync::Arc::new(reqwest::cookie::Jar::default()))
+        };
+        Self {
+            collection,
+            base_ctx,
+            options,
+            uid_counter: 0,
+            cookie_jar,
+            system_proxy: system_proxy_from_env(),
+            clients: HashMap::new(),
+        }
+    }
+
+    /// All client cert entries in match order: bruno.json certs first,
+    /// then --client-cert-config certs (run.js appends them).
+    fn all_client_certs(&self) -> Vec<ClientCertConfig> {
+        let mut out: Vec<ClientCertConfig> = self
+            .collection
+            .bruno_config
+            .get("clientCertificates")
+            .and_then(|c| c.get("certs"))
+            .and_then(|c| c.as_array())
+            .map(|arr| arr.iter().filter_map(ClientCertConfig::from_json).collect())
+            .unwrap_or_default();
+        out.extend(self.options.client_certs.iter().cloned());
+        out
+    }
+
+    /// Index of the first enabled cert whose domain matches the URL.
+    /// Matching uses the original's regex: `^https://` + domain with
+    /// `.` escaped and `*` -> `.*` (getCACertHostRegex in run-single-request.js),
+    /// so only https URLs can match.
+    fn matching_cert(&self, certs: &[ClientCertConfig], url: &str, ctx: &VarContext) -> Option<usize> {
+        for (i, cert) in certs.iter().enumerate() {
+            if cert.disabled {
+                continue;
+            }
+            let domain = ctx.interpolate(&cert.domain);
+            if domain.is_empty() {
+                continue;
+            }
+            let pattern = format!(
+                "^https://{}",
+                domain.replace('.', "\\.").replace('*', ".*")
+            );
+            if let Ok(re) = regex::Regex::new(&pattern) {
+                if re.is_match(url) {
+                    return Some(i);
+                }
+            }
+        }
+        None
+    }
+
+    /// Build a reqwest Identity for a cert entry (files are resolved
+    /// relative to the collection root, as in the original). Errors are
+    /// logged and yield None, mirroring the original which logs
+    /// "Error reading cert/key file" and continues without the cert.
+    fn build_identity(&self, cert: &ClientCertConfig, ctx: &VarContext) -> Option<reqwest::Identity> {
+        let resolve = |p: &str| -> PathBuf {
+            let p = ctx.interpolate(p);
+            let path = PathBuf::from(&p);
+            if path.is_absolute() {
+                path
+            } else {
+                self.collection.root_path.join(path)
+            }
+        };
+        let passphrase = cert
+            .passphrase
+            .as_deref()
+            .map(|p| ctx.interpolate(p))
+            .unwrap_or_default();
+        if cert.cert_type == "pfx" {
+            // reqwest's rustls backend has no PKCS#12 identity parser
+            // (Identity::from_pkcs12_der is native-tls only), so the pfx
+            // is converted to PEM with the openssl CLI when available.
+            // The passphrase is passed via the environment, not argv.
+            let pfx_path = cert.pfx_file_path.as_deref()?;
+            let pfx_path = resolve(pfx_path);
+            let out = std::process::Command::new("openssl")
+                .args(["pkcs12", "-in"])
+                .arg(&pfx_path)
+                .args(["-nodes", "-passin", "env:BRU_RS_PFX_PASSPHRASE"])
+                .env("BRU_RS_PFX_PASSPHRASE", &passphrase)
+                .output();
+            match out {
+                Ok(o) if o.status.success() => {
+                    match reqwest::Identity::from_pem(&o.stdout) {
+                        Ok(id) => Some(id),
+                        Err(e) => {
+                            eprintln!("Error reading pfx file: {e}");
+                            None
+                        }
+                    }
+                }
+                Ok(o) => {
+                    eprintln!(
+                        "Error reading pfx file: openssl pkcs12 failed: {}",
+                        String::from_utf8_lossy(&o.stderr).trim()
+                    );
+                    None
+                }
+                Err(e) => {
+                    eprintln!("Error reading pfx file: could not run openssl: {e}");
+                    None
+                }
+            }
+        } else {
+            let cert_path = cert.cert_file_path.as_deref()?;
+            let key_path = cert.key_file_path.as_deref()?;
+            let cert_pem = std::fs::read(resolve(cert_path));
+            let key_pem = std::fs::read(resolve(key_path));
+            match (cert_pem, key_pem) {
+                (Ok(mut c), Ok(k)) => {
+                    c.extend_from_slice(&k);
+                    match reqwest::Identity::from_pem(&c) {
+                        Ok(id) => Some(id),
+                        Err(e) => {
+                            eprintln!("Error reading cert/key file: {e}");
+                            None
+                        }
+                    }
+                }
+                (Err(e), _) | (_, Err(e)) => {
+                    eprintln!("Error reading cert/key file: {e}");
+                    None
+                }
+            }
+        }
+    }
+
+    /// Effective HTTP version mode: CLI option, else bruno.json
+    /// `http.version`, else http1.
+    fn http_version_mode(&self) -> HttpVersionMode {
+        if let Some(m) = self.options.http_version {
+            return m;
+        }
+        self.collection
+            .bruno_config
+            .get("http")
+            .and_then(|h| h.get("version"))
+            .and_then(|v| v.as_str())
+            .and_then(HttpVersionMode::parse)
+            .unwrap_or(HttpVersionMode::Http1)
+    }
+
+    /// Resolve the proxy URL for a request URL, following the original's
+    /// mode logic (run-single-request.js): --noproxy or a disabled
+    /// collection proxy turns proxying off; a non-inheriting collection
+    /// proxy is used directly (subject to its bypassProxy); otherwise the
+    /// system proxy (env vars) applies, subject to no_proxy.
+    fn resolve_proxy(&self, url: &reqwest::Url) -> Option<String> {
+        if self.options.noproxy {
+            return None;
+        }
+        let coll = parse_collection_proxy(
+            self.collection
+                .bruno_config
+                .get("proxy")
+                .unwrap_or(&Value::Null),
+        );
+        if coll.disabled {
+            return None;
+        }
+        if !coll.inherit {
+            if !should_use_proxy(url, &coll.bypass_proxy) {
+                return None;
+            }
+            let port = match &coll.port {
+                Some(Value::Number(n)) => format!(":{n}"),
+                Some(Value::String(s)) if !s.is_empty() => format!(":{s}"),
+                _ => String::new(),
+            };
+            let auth = if !coll.auth_disabled && !coll.auth_username.is_empty() {
+                format!(
+                    "{}:{}@",
+                    encode_uri_component(&coll.auth_username),
+                    encode_uri_component(&coll.auth_password)
+                )
+            } else {
+                String::new()
+            };
+            return Some(format!("{}://{}{}{}", coll.protocol, auth, coll.hostname, port));
+        }
+        let sys = match url.scheme() {
+            "https" => &self.system_proxy.https_proxy,
+            _ => &self.system_proxy.http_proxy,
+        };
+        let proxy = sys.as_ref()?;
+        if let Some(no_proxy) = &self.system_proxy.no_proxy {
+            if !should_use_proxy(url, no_proxy) {
+                return None;
+            }
+        }
+        Some(proxy.clone())
+    }
+
+    /// Get or build the client for one request's transport configuration.
+    #[allow(clippy::too_many_arguments)]
+    fn client_for(
+        &mut self,
+        url: &reqwest::Url,
+        url_str: &str,
+        ctx: &VarContext,
+        follow: bool,
+        max_redirects: usize,
+        timeout_ms: Option<i64>,
+    ) -> Result<reqwest::blocking::Client, String> {
+        let certs = self.all_client_certs();
+        let cert_idx = self.matching_cert(&certs, url_str, ctx);
+        let proxy = self.resolve_proxy(url);
+        let mode = self.http_version_mode();
+        let key = format!(
+            "{follow}|{max_redirects}|{timeout_ms:?}|{}|{:?}|{}|{mode:?}|{cert_idx:?}|{proxy:?}",
+            self.options.insecure, self.options.cacert, self.options.ignore_truststore
+        );
+        if let Some(c) = self.clients.get(&key) {
+            return Ok(c.clone());
+        }
+        let mut builder = reqwest::blocking::Client::builder();
+        if self.options.insecure {
+            builder = builder.danger_accept_invalid_certs(true);
+        }
+        if let Some(cacert) = &self.options.cacert {
+            match std::fs::read(cacert) {
+                Ok(pem) => match reqwest::Certificate::from_pem(&pem) {
+                    Ok(cert) => {
+                        builder = builder.add_root_certificate(cert);
+                        if self.options.ignore_truststore {
+                            // --ignore-truststore: use the custom CA
+                            // exclusively (getCACertificates with
+                            // shouldKeepDefaultCerts=false)
+                            builder = builder.tls_built_in_root_certs(false);
+                        }
+                    }
+                    Err(e) => eprintln!("[bru-rs] warning: could not load --cacert: {e}"),
+                },
+                Err(e) => eprintln!("[bru-rs] warning: could not read --cacert: {e}"),
+            }
+        }
+        builder = builder.redirect(if !follow {
+            reqwest::redirect::Policy::none()
+        } else {
+            reqwest::redirect::Policy::limited(max_redirects)
+        });
+        if let Some(t) = timeout_ms {
+            if t > 0 {
+                builder = builder.timeout(std::time::Duration::from_millis(t as u64));
+            }
+        }
+        match mode {
+            HttpVersionMode::Http1 => builder = builder.http1_only(),
+            // Forced HTTP/2: the original uses a dedicated http2 transport
+            // (h2c prior knowledge on cleartext, direct h2 on https).
+            // reqwest's prior-knowledge mode is the equivalent: no ALPN
+            // negotiation, HTTP/2 from the first byte.
+            HttpVersionMode::Http2 => builder = builder.http2_prior_knowledge(),
+            // Auto: reqwest negotiates h2 vs http/1.1 via ALPN on https
+            // and uses http/1.1 on cleartext, like the original's probe.
+            HttpVersionMode::Auto => {}
+        }
+        if let Some(jar) = &self.cookie_jar {
+            builder = builder.cookie_provider(jar.clone());
+        }
+        // reqwest auto-detects env proxies by default; the original only
+        // uses the proxies resolved above, so disable auto-detection and
+        // install the resolved proxy (if any) explicitly.
+        builder = builder.no_proxy();
+        if let Some(proxy_url) = &proxy {
+            let parsed = if url.scheme() == "https" {
+                reqwest::Proxy::https(proxy_url)
+            } else {
+                reqwest::Proxy::http(proxy_url)
+            };
+            match parsed {
+                Ok(p) => builder = builder.proxy(p),
+                Err(e) => eprintln!("[bru-rs] warning: invalid proxy {proxy_url}: {e}"),
+            }
+        }
+        if let Some(idx) = cert_idx {
+            if let Some(identity) = self.build_identity(&certs[idx], ctx) {
+                builder = builder.identity(identity);
+            }
+        }
+        let client = builder.build().map_err(|e| e.to_string())?;
+        self.clients.insert(key, client.clone());
+        Ok(client)
+    }
 }
 
 impl<'a> Executor<'a> {
@@ -334,6 +964,14 @@ impl<'a> Executor<'a> {
             let value = ctx.interpolate(&p.value);
             url_str = url_str.replace(&format!(":{name}"), &value);
         }
+        // run-single-request.js: prepend http:// when no explicit scheme,
+        // then apply settings.encodeUrl.
+        if !has_explicit_scheme(&url_str) {
+            url_str = format!("http://{url_str}");
+        }
+        if item.request.settings.encode_url {
+            url_str = encode_url(&url_str);
+        }
         let mut url = match reqwest::Url::parse(&url_str) {
             Ok(u) => u,
             Err(e) => {
@@ -380,7 +1018,17 @@ impl<'a> Executor<'a> {
         let mut body_form: Option<Vec<(String, String)>> = None;
         let mut default_content_type: Option<&str> = None;
 
-        match body.mode.as_str() {
+        // A graphql-request (meta.type: graphql) whose http block does not
+        // repeat `body: graphql` still sends its body:graphql as GraphQL.
+        let effective_mode: &str =
+            if item.req_type == "graphql-request" && body.graphql_query.is_some()
+                && (body.mode.is_empty() || body.mode == "none")
+            {
+                "graphql"
+            } else {
+                body.mode.as_str()
+            };
+        match effective_mode {
             "json" => {
                 let raw = body.json.clone().unwrap_or_default();
                 let text = ctx.interpolate(&raw);
@@ -463,7 +1111,20 @@ impl<'a> Executor<'a> {
                             }
                         }
                     } else {
-                        form = form.text(name, ctx.interpolate(&p.value));
+                        // text part; createFormData passes contentType through
+                        // when the part carries an @contentType(...) note
+                        let text_value = ctx.interpolate(&p.value);
+                        let mut part =
+                            reqwest::blocking::multipart::Part::text(text_value.clone());
+                        if !p.content_type.is_empty() {
+                            part = match part.mime_str(&p.content_type) {
+                                Ok(m) => m,
+                                Err(_) => {
+                                    reqwest::blocking::multipart::Part::text(text_value)
+                                }
+                            };
+                        }
+                        form = form.part(name, part);
                     }
                 }
                 multipart_form = Some(form);
@@ -494,13 +1155,25 @@ impl<'a> Executor<'a> {
                 }
             }
             "graphql" => {
+                // prepare-request.js builds {query, variables} with
+                // variables defaulting to '{}'; run-single-request.js then
+                // JSON-parses the interpolated variables and throws on
+                // invalid JSON ("Failed to parse GraphQL variables").
                 let query = ctx.interpolate(body.graphql_query.as_deref().unwrap_or(""));
                 let mut obj = Map::new();
                 obj.insert("query".into(), json!(query));
-                if let Some(vars_raw) = &body.graphql_vars {
-                    let vars_text = ctx.interpolate(vars_raw);
-                    if let Ok(v) = serde_json::from_str::<Value>(&vars_text) {
+                let vars_text = ctx.interpolate(body.graphql_vars.as_deref().unwrap_or("{}"));
+                let vars_text = if vars_text.trim().is_empty() { "{}".to_string() } else { vars_text };
+                match serde_json::from_str::<Value>(&vars_text) {
+                    Ok(v) => {
                         obj.insert("variables".into(), v);
+                    }
+                    Err(e) => {
+                        let msg = format!("Failed to parse GraphQL variables: {e}");
+                        println!("{} ({})", strip_extension(&rel), msg);
+                        result.error = Some(msg);
+                        result.run_duration = started.elapsed().as_secs_f64();
+                        return result;
                     }
                 }
                 let value = Value::Object(obj);
@@ -513,8 +1186,18 @@ impl<'a> Executor<'a> {
 
         if !has_content_type {
             if let Some(ct) = default_content_type {
-                if body.mode != "multipartForm" {
+                if effective_mode != "multipartForm" {
                     headers.push(("content-type".to_string(), ct.to_string()));
+                }
+            }
+        }
+        // body:file with an explicit @contentType: prepare-request.js sets
+        // the content-type header from the file entry unconditionally.
+        if effective_mode == "file" {
+            if let Some(fp) = body.file.iter().find(|f| f.selected) {
+                if !fp.content_type.is_empty() {
+                    let ct = fp.content_type.clone();
+                    set_header(&mut headers, "content-type", ct);
                 }
             }
         }
@@ -561,33 +1244,22 @@ impl<'a> Executor<'a> {
         result.req_headers = Some(req_headers_map);
         result.req_data = req_data.clone();
 
-        // Client (per request: redirect/timeout settings are per request)
-        let mut builder = reqwest::blocking::Client::builder();
-        if self.options.insecure {
-            builder = builder.danger_accept_invalid_certs(true);
-        }
-        if let Some(cacert) = &self.options.cacert {
-            match std::fs::read(cacert) {
-                Ok(pem) => match reqwest::Certificate::from_pem(&pem) {
-                    Ok(cert) => builder = builder.add_root_certificate(cert),
-                    Err(e) => eprintln!("[bru-rs] warning: could not load --cacert: {e}"),
-                },
-                Err(e) => eprintln!("[bru-rs] warning: could not read --cacert: {e}"),
-            }
-        }
+        // Client: cached per transport configuration (redirect/timeout
+        // settings are per request; cookies/proxy/certs/http-version are
+        // resolved per request URL).
         let follow = item.request.settings.follow_redirects.unwrap_or(true);
+        // run-single-request.js: settings.maxRedirects ?? request.maxRedirects
+        // ?? 5; invalid or negative falls back to 5; followRedirects=false
+        // forces 0. parse_settings already maps non-numeric to None.
         let max_redir = item.request.settings.max_redirects.unwrap_or(5);
-        builder = builder.redirect(if !follow {
-            reqwest::redirect::Policy::none()
-        } else {
-            reqwest::redirect::Policy::limited(max_redir)
-        });
-        if let Some(t) = item.request.settings.timeout_ms {
-            if t > 0 {
-                builder = builder.timeout(std::time::Duration::from_millis(t as u64));
-            }
-        }
-        let client = match builder.build() {
+        let client = match self.client_for(
+            &url,
+            &url.to_string(),
+            &ctx,
+            follow,
+            max_redir,
+            item.request.settings.timeout_ms,
+        ) {
             Ok(c) => c,
             Err(e) => {
                 let msg = e.to_string();
@@ -597,6 +1269,12 @@ impl<'a> Executor<'a> {
                 return result;
             }
         };
+        if self.options.verbose {
+            eprintln!("[verbose] {} {}", item.request.method, url);
+            for (n, v) in &headers {
+                eprintln!("[verbose] > {n}: {v}");
+            }
+        }
 
         let method = reqwest::Method::from_bytes(item.request.method.as_bytes())
             .unwrap_or(reqwest::Method::GET);
@@ -667,6 +1345,12 @@ impl<'a> Executor<'a> {
             status_text,
             elapsed_ms
         );
+        if self.options.verbose {
+            eprintln!("[verbose] < {status} {status_text} ({http_version})");
+            for (n, v) in &resp_headers {
+                eprintln!("[verbose] < {n}: {v}");
+            }
+        }
 
         let res_info = ResponseInfo {
             status,

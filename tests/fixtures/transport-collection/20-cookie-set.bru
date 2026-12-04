@@ -1,0 +1,16 @@
+meta {
+  name: Cookie Set
+  type: http
+  seq: 20
+}
+
+get {
+  url: {{baseUrl}}/set-cookie
+  body: none
+  auth: none
+}
+
+assert {
+  res.status: eq 200
+  res.body.ok: eq true
+}
