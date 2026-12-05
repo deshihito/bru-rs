@@ -89,49 +89,83 @@ bru run -r -o report.json -f json
   フォーム URL エンコード、マルチパート（ファイルパートを含む）、
   ファイル、GraphQL
 - 認証: basic、bearer、API キー、digest（MD5）、OAuth1、
-  OAuth2（client credentials、password、PKCE 付き authorization
-  code、implicit）、NTLM、WSSE、AWS Signature v4、Akamai EdgeGrid
+  OAuth2（client credentials と password グラントを実行単位で
+  取得・キャッシュ。本家 CLI と同じ。その他のグラントは
+  「未実装」を参照）、NTLM、WSSE、AWS Signature v4、Akamai
+  EdgeGrid
 - アサーション（`assert {}` ブロック、全28演算子）と
   `vars:post-response`
 - QuickJS ランタイム上での事前リクエストスクリプト、事後レスポンス
   スクリプト、`tests {}` ブロックの JavaScript 実行（本家が safe
   sandbox モードで使うのと同じエンジン系統）。`bru`、`req`、`res`
   オブジェクト、`test()` / `expect()`、
-  `bru.runner.setNextRequest` / `stopExecution` を含む
+  `bru.runner.setNextRequest` / `stopExecution`、`bru.sendRequest`
+  （文字列 URL または設定オブジェクト、本家のコールバック契約、
+  Cookie jar を経由しない同一トランスポート）を含む
 - Cookie（実行単位で共有する jar、`--disable-cookies`）、プロキシ
   （コレクション設定、環境変数、`--noproxy`）、クライアント証明書
   （mTLS、PEM と PKCS#12）、HTTP/2、リダイレクト、タイムアウト
-- レポーター: コンソール、JSON、JUnit、HTML。終了コードは本家と一致
+- グローバル環境（`--global-env`、`--global-env-var`、
+  `--workspace-path`）: コレクションから上方へのワークスペース
+  探索、`extends` チェーン付き `environments/<name>.yml`、最も
+  低い変数優先順位、終了コード 11/12/13
+- コンソール出力の色付けは本家の chalk 出力と同一（要素・色・
+  有効化規則: TTY 判定、`FORCE_COLOR`、`--color`。パイプ時は無色）
+- レポーター: コンソール、JSON、JUnit、HTML。終了コードは本家と
+  一致。JSON サマリーは CLI 自身の9フィールドとその集計規則、
+  JUnit は CLI のバイトレベル形式、HTML は CLI 同梱の Vue
+  テンプレートへの結果 JSON 注入（CLI の書き方そのもの）
+- `bru import openapi`（OpenAPI 3.x と Swagger 2.0、JSON/YAML）
+  と `bru import postman`（v2.x JSON、`--env` 環境ファイルと
+  インポートレポート付き）。`bru` / `opencollection`（yml）
+  コレクション出力、または `--output-file` のコレクション JSON
+- `bru docs generate`: 本家のテンプレートと CDN レンダラを使う
+  単独 HTML ドキュメントページ。`--envs` / `--all-envs` /
+  `--tags` の絞り込みと git リモートリンク付き
 
 ### 未実装
 
-- `bru import` と `bru docs`: 「未実装」のメッセージを表示して
-  コード 255 で終了します。どちらも `@usebruno/converters`
-  パッケージ（OpenAPI / Postman / WSDL 変換）に依存しています。
-- スクリプトからの `bru.sendRequest`: 明示的なエラーを返します。
-- OAuth2 の authorization code フロー: 対話的なブラウザ認可の
-  ステップとトークンの自動更新は未実装です。認可コードの交換と
-  PKCE は実装済みです。
-- グローバル環境（`--global-env`、`--global-env-var`、
-  `--workspace-path`）: 値は読み取って無視し、その旨を表示します。
-- コンソール出力の色付け: 出力は常に色なしです。記号とテキストは
+- `bru import wsdl`: 読み取りステップとメッセージは本家と一致
+  しますが、WSDL 変換自体は未実装で、明示的なエラーで終了します
+  （本家の変換器は約1,490行＋wsdl-core 依存）。
+- `bru import postman` のスクリプト変換: スクリプトは本家の
+  既定どおり破棄されます。`--preserve-scripts` 指定時は変換の
+  代わりに警告として報告します（本家の pm.* 変換器は約3,300行）。
+- OpenAPI 変換器の一部: `opencollection`（yml）ライタはサブセット
+  レイアウト、OpenAPI 3.1 固有の構文・callbacks・links は変換
+  されず、サーバーは最初の1つだけが `baseUrl` 環境変数になります。
+- `bru docs generate`: 埋め込む OpenCollection YAML はサブセット
+  変換器（http/graphql アイテム、フォルダ、環境）の出力です。
+  HTML シェル、ファイル名、メッセージ、絞り込み、終了コードは
   本家と一致します。
-- HTML レポーターはローカルで生成する静的レポートです。本家は
-  CDN から読み込む Vue アプリケーションを提供します。
+- スクリプトからのグローバル環境変数への書き込みはワークスペース
+  ファイルへ永続化されません（本家は永続化します）。
+- OAuth2 の `authorization_code` / `implicit` グラントは、本家
+  CLI と同様にトークンを生成しません（prepare-request が対象
+  ブロックを落とすため。ブラウザは開きません）。保存済み
+  refresh token による自動更新は `auto_refresh_token` 有効時に
+  デスクトップ版の意味論に従います。
 
-本家との意図的な差異（詳細は `docs/SPEC.md` のセクション9）:
+例外提案 — 本家にバグがあり、bru-rs が意図的に再現していない
+箇所（詳細は `docs/SPEC.md` セクション9）:
 
-- 本家のバグは再現しません。例えば本家は `query {}` ブロックの
-  パラメータを送信しませんが、bru-rs は送信します。
-- `@usebruno/cli` 1.16.0 の公開 npm ビルドと同バージョンの Bruno
-  ソースツリーで異なる箇所（JavaScript ランナー API、OAuth2、
-  Cookie、いくつかの認証ブロック）では、bru-rs はソースツリーに
+- 本家は `query {}` ブロックのパラメータを送信しませんが、
+  bru-rs は送信します。
+- 本家 1.16.0 は `params:path` / `params:query` ブロックを
+  パースできません（文法バグ）。bru-rs は受理します。
+- 秘密変数は `''` に解決されます。公開版 1.16.0 は文字列
+  `null` に解決します（ソースツリーは `''` を返します）。
+
+公開版 1.16.0 とのその他の残差異:
+
+- JSON レポートの `results[]` エントリは 1.16.0 が出さない追加
+  フィールド（name / path / status / runDuration、pre-request /
+  post-response のテスト結果）を持ちます。`summary` オブジェクト
+  は同一です。
+- 公開版 1.16.0 に存在しない機能（`bru.sendRequest`、グローバル
+  環境、`bru import`、`bru docs`、OAuth2 トークン取得、Cookie
+  jar、`bru.runner`）は、唯一の仕様である Bruno ソースツリーに
   従います。
-- JSON レポートのサマリーは bruno-common の `getRunnerSummary` に
-  従います（18フィールド）。1.16.0 の CLI は9フィールドを表示し、
-  アサーション失敗の数え方も異なります。
-- JUnit 出力は本家の構造と一致します。バイトレベルの整形
-  （属性の順序、空白）は異なります。
 
 ## ベンチマーク
 

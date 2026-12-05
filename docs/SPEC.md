@@ -332,44 +332,48 @@ item = {
 
 ### 8.1 コンソール出力
 
+- 実行前に、対象ごとに `Running Request` / `Running Folder` / `Running Folder Recursively` の見出し（yellow、末尾スペース＋改行を含む文字列＋改行）を出す（§9.7 の 19(d)）
 - リクエスト毎に `{相対パス（拡張子を除く）} ({status} {statusText}) - {responseTime} ms` を1行出す。エラー時は `{パス} ({エラーメッセージ})`
-- assert 結果は `Assertions` 見出しの下に `   ✓ {lhs}: {rhs}` / `   ✕ {lhs}: {rhs}` の行で出し、fail 時は続けてエラー文を出す
-- 実行後に集計表（`📊 Execution Summary`、Metric / Result の2列。行は Status（`✓ PASS` / `✗ FAIL`）、Requests、Tests、Assertions、Duration (ms)）と `Ran all requests - {合計} ms` を出す。Requests セルは `N (x Passed, y Failed, z Skipped, w Skipped (Bail))` の形で、該当する分だけを並べる
+- assert 結果は見出しなしで `   ✓ assert: {lhs}: {rhs}` / `   ✕ assert: {lhs}: {rhs}` の行で出し、fail 時は続けてエラー文を出す。JS の test 結果も見出しなしで同形式（`assert:` プレフィックスなし）
+- 実行後は公開版の3行サマリー（`Requests:` / `Tests:` / `Assertions:`、ラベル12桁右詰め、全体 bold、passed は緑、failed は0より大きい場合のみ赤）と `Ran all requests - {合計} ms` を出す（§9.7 の 19(c)）
 - 対象が0件なら `No requests found`。grpc / ws の除外がある場合は §3 の Ignored 表示が付く
-- 本家は chalk で色付けする。実装は色なし（✓ / ✕ 等の記号は同じ）
-- `--delay` が数値でない場合の注意は、本家は2件目以降のリクエスト前に毎回 stdout へ出す。実装は実行前に1回だけ stderr へ出す
+- 色付けは本家の chalk と同一（§9.7 の 19(a)）。パイプ時は無色でバイト一致する
+- `--delay` が数値でない場合の注意は、本家どおり2件目以降のリクエスト前に毎回 stdout（赤）へ出す
 
 ### 8.2 JSON レポート
 
 - 構造は `{summary, results}` で、インデント2で書き出す
-- `summary` は `getRunnerSummary` の18フィールド: totalRequests / passedRequests / failedRequests / errorRequests / skippedRequests / skippedByBail / totalAssertions / passedAssertions / failedAssertions / totalTests / passedTests / failedTests / totalPreRequestTests / passedPreRequestTests / failedPreRequestTests / totalPostResponseTests / passedPostResponseTests / failedPostResponseTests。集計規則は「assert か test が1つでも失敗したリクエストは failed、失敗がなく status が error のリクエストは error、それ以外は passed、skipped は別枠」。v1.16.0 パッケージ同梱版との集計差異は §9.2 の 3
+- `summary` は公開版 CLI 自身の9フィールド（totalRequests / passedRequests / failedRequests / totalAssertions / passedAssertions / failedAssertions / totalTests / passedTests / failedTests、この順）。集計規則は公開版どおり「assert/test を持つリクエストは失敗しても passed、failedRequests は assert/test なし＋エラーのみ」。bru-rs の pre-request / post-response のテスト結果は totalTests 系に合算する（公開版にはバケットが1つしかないため）。経緯は §9.7 の 20
 - `results[]` のエントリ: `test {filename}`、`request {method, url, headers, data}`、`response {status, statusText, httpVersion, headers, data, url, responseTime, duration, size}`、`error`、`status`（pass / error / skipped）、`assertionResults[] {uid, lhsExpr, rhsExpr, rhsOperand, operator, status, error?}`、`testResults` / `preRequestTestResults` / `postResponseTestResults`（`{description, status, error}` の配列。JS の test() 結果が入る）、`runDuration`、`suitename`、`name`、`path`。`bru.runner.setNextRequest` が呼ばれた場合は `nextRequestName` も入る
 - skipped なエントリは response が縮小形（status は文字列 `'skipped'`、data は null、responseTime は 0）になり、`skipped` と `skipReason` を持つ
 - `uid` は本家では nanoid。実装も21文字の同形式の文字列を生成する（値そのものは一致しない）
 
 ### 8.3 JUnit レポート
 
-- 構造は `testsuites > testsuite`（リクエスト毎）。testsuite の属性は name / file / errors / failures / skipped / tests / timestamp / hostname / time
-- assert 毎に testcase を作り、name は `{lhsExpr} {rhsExpr}`、time は runDuration をその suite のテスト件数で割った値。fail の場合は `failure` 要素にエラー文が入る。JS の test 結果（pre-request / tests / post-response）も testcase になり、name は description、テスト件数は4種の合計（junit.js 準拠）
+公開版 1.16.0 の `reporters/junit.js` のバイト形式（§9.7 の 21）:
+
+- XML 宣言は `<?xml version="1.0"?>`（encoding なし）、インデントは2スペース、末尾改行なし、空要素は自己終了
+- testsuite の属性順は name / errors / failures / skipped / tests / timestamp / hostname / time（file 属性なし）。name は suitename（パスの拡張子を除いたもの）
+- assert 毎に testcase を作り、name は `{lhsExpr} {rhsExpr}`、classname はリクエスト URL、time は runDuration をその suite のテスト件数で割った値（小数3桁）。fail の場合は `failure` 要素にエラー文が入る。JS の test 結果（pre-request / tests / post-response）も testcase になり、name は description
 - エラーのリクエストは tests=1 として、`Test suite has no errors` という testcase に `error` 要素が入る
 - skipped のリクエストは `skipped` 要素を持ち、bail による場合はメッセージが `Request skipped due to bail` になる
 
 ### 8.4 HTML レポート
 
-本家は `bruno-cli/src/reporters/html.js` が `@usebruno/common` の `generateHtmlReport`（`bruno-common/src/runner/reports/html/`）を呼ぶ。実体は Vue＋naive-ui を CDN（unpkg）から読み込む SPA で、実行結果一式を base64 JSON として埋め込み、サマリ（totalRequests 等）とリクエスト一覧（リクエスト/レスポンス詳細、assert/test 結果）を描画する。bru-rs も単一 HTML に結果サマリとリクエスト一覧（メソッド・URL・ステータス・所要時間・assert/test 結果・リクエスト/レスポンスボディ）を出す実装にした（`src/report.rs` の `make_html_report`）。差異: (1) bru-rs は外部リソースを一切読まない静的 HTML で、描画済みテキストとして同じ情報を含む。(2) 機械可読データは base64 ではなく `application/json` スクリプトブロックに JSON レポートそのものを埋め込む。(3) バイト一致は狙わない（本家は SPA のため比較不能）。
+公開版 1.16.0 の `reporters/html.js` と同一構成: 同梱テンプレート `html-template.html`（Vue 3＋naive-ui を unpkg CDN から読み込む）の `__RESULTS_JSON__` を、JSON レポート（`{summary, results}`、インデント2）で置換して書き出す。サーバーは立てない。テンプレート実物を `src/html_template.html` にバンドルしている（§9.7 の 22）。
 
 ### 8.5 出力先
 
-レポートの出力先ディレクトリが存在しない場合は終了コード 2 で終了する。書き込みに成功すると `Wrote {format} results to {path}` を表示する。
+レポートの出力先ディレクトリが存在しない場合は終了コード 2 で終了する。書き込みに成功すると、`-o` の場合は公開版どおり `Wrote results to {path}`、`--reporter-*` の場合は `Wrote {format} results to {path}` を表示する。
 
 ### 8.6 確定事項（2026-12-04 実測）
 
 npm 公開の `@usebruno/cli@1.16.0` を実機で動かして確定したもの。npm 同梱版は ref-bruno の v1.16.0 ソースより古い世代のコードを含む（§9.6 の 13）ため、食い違う場合は ref-bruno ソースを正とした:
 
-- **JUnit**: 同一フィクスチャ（@ローカル変数フィクスチャ）で実出力して diff した。構造（testsuites/testsuite/testcase、fail 時の failure 要素、エラー時の error testcase）は一致。バイト単位では一致しない: npm 版は XML 宣言が `<?xml version="1.0"?>`（encoding なし）、testsuite に `file` 属性がなく、classname がリクエストパスではなく URL になる。ref-bruno の junit.js は `file` 属性を持ち classname はパスであり、bru-rs は ref 準拠（§9.6 の 15）
+- **JUnit**: 同一フィクスチャ（@ローカル変数フィクスチャ）で実出力して diff した。構造（testsuites/testsuite/testcase、fail 時の failure 要素、エラー時の error testcase）は一致。バイト単位では一致しない: npm 版は XML 宣言が `<?xml version="1.0"?>`（encoding なし）、testsuite に `file` 属性がなく、classname がリクエストパスではなく URL になる。ref-bruno の junit.js は `file` 属性を持ち classname はパスであり、当時は bru-rs は ref 準拠とした（§9.6 の 15）。**2026-12-05 に公開版準拠へ変更済み（§9.7 の 21）**
 - **yargs 引数エラー**: 未知オプション・値不足（`--env` のみ）・未知コマンド・引数なし、すべて終了コード **1**（実測）。bru-rs も 1 に合わせた
 - **`@` ローカル変数**: 2リクエスト連鎖フィクスチャ（A の `vars:post-response` で `@localTok` と通常変数を設定し、B が両方をヘッダで使う）を本家で実行したところ、`@localTok` も通常変数と**同じく後続リクエストへ引き継がれた**（B のヘッダに値が入った）。本家 CLI の VarsRuntime は local フラグを見ていないためで、bru-rs も同じく引き継ぐ
-- **chalk 色付け**: pty 下（`script -qec`）で本家を実行しても、この環境では ANSI 色コードは一切出なかった（TERM 未設定のため chalk が無色判定）。bru-rs は常時無色なので、この環境では一致する。色が出る端末では本家だけが色付けする差が残る（§9.6 の 16）
+- **chalk 色付け**: pty 下（`script -qec`）で本家を実行しても、この環境では ANSI 色コードは一切出なかった（TERM 未設定のため chalk が無色判定）。bru-rs は常時無色なので、この環境では一致する。色が出る端末では本家だけが色付けする差が残る（§9.6 の 16）。**2026-12-05 に色付けを実装し、TERM ありの pty 実測でバイト一致を確認（§9.7 の 19）**
 
 ## 9. 既知の差異（本家 v1.16.0 実機突き合わせ、2026-12-04）
 
@@ -419,3 +423,22 @@ npm 公開の `@usebruno/cli@1.16.0` を実機で動かして確定したもの�
 17. **残る未実装・制約。** (a) digest 認証は本家どおり MD5 のみ（MD5-sess / SHA-256 / auth-int は本家にも無い）。awsv4 の profileName 解決は `~/.aws/credentials` のみで `~/.aws/config` を見ない。awsv4 の canonical URI は既存の `%XX` を再エンコードする（aws4 の encodeURI 方式とはエンコード済みパスで差が出うる）。multipart ボディの awsv4 署名はペイロードハッシュを空ボディで計算する。(b) OAuth2 の authorization_code 対話ステップ（ブラウザ認可）と自動リフレッシュは未実装。(c) NTLM は reqwest のコネクションプールでの再利用が前提で、サーバーが接続を切る場合はハンドシェイクが成立しないことがある。キー交換を行うサーバー構成では MIC のセッションキーが本家（axios-ntlm）と異なる可能性がある。(d) JS のグローバル環境変数と `bru.sendRequest` は未対応（後者は明示エラー）。(e) HTML レポーターは実装済みだが本家（CDN 依存の Vue SPA）とは構造が異なる（§8.4）。
 19. **digest / awsv4 / HTML レポーターの実装（2026-12-04 追加）。** digest は RFC 7616 §3.9.1 の実例（Mufasa、response `6629fae49393a05397450978507c4ef1`）で単体検証し、固定 nonce の簡易 digest サーバー（`tests/fixtures/echo_server.py` の `/protected/digest`、期待 response をサーバー側で独立計算）との往復で 200 を確認した（統合テスト `digest_and_awsv4_auth_round_trip`、`tests/fixtures/auth-collection`）。awsv4 は AWS 公式 aws-sig-v4-test-suite の get-vanilla（署名 `5fa00fa31553b73ebf1942676e86291e8372ff2a2260956d9b8aae1d763fbf31`）と get-vanilla-query-order-key-case、AWS ドキュメントの IAM ListUsers 実例で単体検証し、echo サーバーで `Authorization` / `X-Amz-Date` / `X-Amz-Security-Token` の存在と形式を同統合テストで確認した。HTML レポーターは同統合テストでサマリとリクエスト一覧の含有を確認した（npm 版の実出力採取は行わず、ref-bruno の template.ts を根拠にした）。
 18. **`bru import` / `bru docs` は未実装。** 本家 import は `@usebruno/converters`（OpenAPI/WSDL/Postman 変換）、docs generate は同 converters の `brunoToOpenCollection` と bruno-common の `generateApiDocsHtml` に依存する大規模機能のため、bru-rs では「未実装を明示するメッセージ＋終了コード 255」とした。再現条件: converters 相当の変換器を実装すること。
+
+### 9.7 ドロップイン化（2026-12-05、公開版 1.16.0 をオラクルに再突き合わせ）
+
+方針変更: ユーザー指示により「許容できる差分はサイズと速度のみ」とし、ユーザーに見える出力が食い違う場合は公開版 `@usebruno/cli` 1.16.0 を正とした（§9.6 の 13 で ref を正とした判断は、出力形式に関する限りここで置き換える）。突き合わせは同一フィクスチャ（`tests/fixtures/collection` ＋ echo サーバー）で両バイナリを実行し、stdout（無色時・pty 色付き時）、JSON/JUnit/HTML レポート、終了コードを diff した。
+
+解消した差異:
+
+19. **コンソール出力。** (a) 色付けを実装（`src/color.rs`）: chalk 3 / supports-color 7.2 準拠のレベル検出（TTY、`FORCE_COLOR`、`--color`。`NO_COLOR` は本家が honor しないため bru-rs もしない）、改行をまたぐ場合は chalk と同じく閉じて開き直す。pty 実測で色付き stdout がオラクルとバイト一致（タイミング値除く）。(b) assert 行は `assert: <lhs>: <rhs>` 形式にし、「Assertions」「Tests」の見出し行を削除（公開版の形式）。(c) サマリーは cli-table3 の表をやめ、公開版の bold 3行（`Requests:` / `Tests:` / `Assertions:`、ラベル12桁）＋緑/赤の部分色付けにした。(d) 実行見出し `Running Request` / `Running Folder` / `Running Folder Recursively`（yellow、末尾スペース＋改行込み）を追加。(e) `-o` 使用時の書き出し行は `Wrote results to <path>`（公開版）。`--reporter-*` は公開版に無いため ref 形式の `Wrote <format> results to <path>` を維持。
+20. **JSON レポート summary。** 公開版の9フィールドとその集計（assert/test を持つリクエストは失敗しても passed、failedRequests は「assert/test なし＋エラー」のみ）に変更。フィクスチャ実測で summary は §9.1 の query バグ由来の1件（failedAssertions 3 vs 2）を除き全フィールド一致。`results[]` の追加フィールド（name/path/status/runDuration、pre/post テスト結果）は公開版に受け皿が無いため残置（README に明記）。
+21. **JUnit。** 公開版 junit.js のバイト形式に全面変更（宣言 `<?xml version="1.0"?>`、2スペースインデント、末尾改行なし、testsuite 属性順 name/errors/failures/skipped/tests/timestamp/hostname/time、file 属性なし、classname はリクエスト URL、testcase time は runtime/件数）。実測 diff は §9.1 の例外スイートを除き一致（timestamp/hostname/time を正規化）。§9.6 の 15 は解消。
+22. **HTML レポーター。** 公開版同梱の `html-template.html`（Vue 3 + naive-ui を unpkg CDN から読む実物テンプレート）をバンドルし、`__RESULTS_JSON__` を JSON レポートで置換する公開版と同一の構成にした。サーバーは立てない（公開版も立てない）。§9.6 の 17(e) は解消。
+23. **URL の末尾 `?`。** クエリパラメータが無い場合でも `Url::query_pairs_mut()` を呼ぶことで URL 文字列に `?` が残り、レポートの request.url と JUnit classname が本家とずれていた。追加するパラメータがある場合のみ触るよう修正。
+24. **`bru.sendRequest`。** 実装した（`src/jsrt.rs` のホスト決済＋ `Executor::send_script_request`）。文字列 URL / Axios 設定オブジェクト、補間なし、Cookie jar を経由しない同一トランスポート、コールバック契約（失敗時は `callback(error, null)`、error.status 正規化、コールバックが投げた場合のみ reject）まで ref ソースどおり。fire-and-forget のコールバックもスクリプト終了前に決済する。なお公開版 1.16.0 の @usebruno/js には sendRequest 自体が存在しない（ref が唯一の仕様）。
+25. **グローバル環境。** 実装した（`src/main.rs` / `src/yaml_env.rs` / `src/interp.rs`）。ワークスペース上方探索、`--workspace-path` 検証（終了コード 11）、自動探索失敗（12）、環境ファイル欠如（13）、`<workspace>/environments/<name>.yml`（extends 継承、secret は `''`、typed value 変換）、優先順位は最低、`--global-env-var` は `--global-env` なしでも有効。残: スクリプトからの書き戻しの永続化は未実装。公開版 1.16.0 にはこの機能自体が無い（ref が唯一の仕様）。
+26. **OAuth2。** ランナー配線を CLI の prepare-request 意味論に変更: `authorization_code` / `implicit` は黙ってトークンなし（ブラウザも開かずエラーも出ない）、トークン取得失敗は `OAuth2 token fetch error: <msg>` を表示してトークンなしで続行。`auto_fetch_token=false` は保存済みトークンがあれば期限切れでもそれを返し、無ければ何もしない。自動リフレッシュは `auto_refresh_token=true` ＋保存済み refresh token がある場合に refresh_token grant（refresh_token_url 優先）を試し、失敗時は元の grant で再取得する（デスクトップ版 `refreshOauth2Token` の意味論。CLI 自身は autoRefreshToken を読むが使わない）。§9.6 の 17(b) はこの形で解消。
+27. **`bru import` / `bru docs`。** 公開版 1.16.0 には両コマンド自体が存在しない（yargs の Unknown arguments になることを実測）。そのため ref ツリーの CLI を仕様としてサブセット実装した（`src/import.rs` / `src/docs.rs`）。import: OpenAPI 3.x / Swagger 2.0（$ref 解決、オブジェクトスキーマのクエリパラメータ展開、本文の例生成、servers → baseUrl 環境、tags/path グルーピング、basic/bearer/apikey 配置）と Postman v2.x（フォルダ木、URL/ヘッダ/ボディ/認証、コレクション変数、`--env` 環境、インポートレポート）を bru / opencollection(yml) / `--output-file` JSON で出力。docs generate: HTML シェル・ファイル名・メッセージ・環境/タグ絞り込み・git リンク・終了コードは bruno-common の api-docs と同一、埋め込み OpenCollection YAML はサブセット変換。未完: WSDL 変換（約1,490行＋wsdl-core）、Postman スクリプト変換（約3,300行）、yml ライタの完全な filestore 互換、OpenAPI 3.1 固有構文。§9.6 の 18 はこの範囲で解消。
+28. **`--version`。** クレートバージョン（0.1.0）を出していたため、再現対象の CLI バージョン `1.16.0` を出すよう変更。
+
+残る差異は §9.1（例外提案2件）、§9.6 の 14（秘密変数の `''` 解決、例外提案として残置）、20 の results[] 追加フィールド、および 27 の未完範囲のみ。

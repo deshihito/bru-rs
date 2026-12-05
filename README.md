@@ -88,51 +88,92 @@ original CLI.
 - Request bodies: JSON (with comment stripping), text, XML, form
   urlencoded, multipart (including file parts), file, GraphQL
 - Authentication: basic, bearer, API key, digest (MD5), OAuth1,
-  OAuth2 (client credentials, password, authorization code with PKCE,
-  implicit), NTLM, WSSE, AWS Signature v4, Akamai EdgeGrid
+  OAuth2 (client credentials and password grants fetched and cached
+  per run, as in the original CLI; see "Not implemented" for the
+  other grants), NTLM, WSSE, AWS Signature v4, Akamai EdgeGrid
 - Assertions (`assert {}` blocks, all 28 operators) and
   `vars:post-response`
 - JavaScript execution of pre-request scripts, post-response scripts,
   and `tests {}` blocks on a QuickJS runtime (the same engine family
   the original uses in its safe sandbox mode), including the `bru`,
-  `req`, and `res` objects, `test()` / `expect()`, and
-  `bru.runner.setNextRequest` / `stopExecution`
+  `req`, and `res` objects, `test()` / `expect()`,
+  `bru.runner.setNextRequest` / `stopExecution`, and
+  `bru.sendRequest` (string URL or config object, with the original's
+  callback contract; sent through the same transport machinery,
+  without the cookie jar, as in the original)
 - Cookies (shared jar per run, `--disable-cookies`), proxies
   (collection config, environment variables, `--noproxy`), client
   certificates (mTLS, PEM and PKCS#12), HTTP/2, redirects, timeouts
-- Reporters: console, JSON, JUnit, HTML; exit codes match the original
+- Global environments (`--global-env`, `--global-env-var`,
+  `--workspace-path`): workspace discovery from the collection
+  upward, `environments/<name>.yml` files with `extends` chains,
+  lowest variable precedence, exit codes 11/12/13 as in the original
+- Console output coloring identical to the original's chalk output
+  (same elements, colors, and enablement rules: TTY detection,
+  `FORCE_COLOR`, `--color`; piped output is uncolored)
+- Reporters: console, JSON, JUnit, HTML; exit codes match the
+  original. The JSON report summary is the CLI's own 9-field summary
+  with the CLI's counting rules; JUnit matches the CLI's byte-level
+  format; the HTML report is the CLI's bundled Vue template with the
+  results JSON injected, as the CLI writes it
+- `bru import openapi` (OpenAPI 3.x and Swagger 2.0, JSON or YAML)
+  and `bru import postman` (v2.x JSON, with `--env` environment
+  files and the import report), writing `bru` or `opencollection`
+  (yml) collections, or the collection JSON with `--output-file`
+- `bru docs generate`: standalone HTML documentation page using the
+  original's template and CDN renderer, with `--envs` / `--all-envs`
+  / `--tags` filtering and the git remote link
 
 ### Not implemented
 
-- `bru import` and `bru docs`: print a "not implemented" message and
-  exit with code 255. Both depend on the `@usebruno/converters`
-  package (OpenAPI / Postman / WSDL conversion).
-- `bru.sendRequest` from scripts: returns an explicit error.
-- OAuth2 authorization code flow: the interactive browser
-  authorization step and automatic token refresh are not implemented.
-  Exchanging an authorization code and PKCE are implemented.
-- Global environments (`--global-env`, `--global-env-var`,
-  `--workspace-path`): values are read and ignored, with a note.
-- Console output coloring: output is never colored. Symbols and text
-  match the original.
-- The HTML reporter is a static report generated locally; the
-  original serves a Vue application loaded from a CDN.
+- `bru import wsdl`: the read step and its messages match the
+  original; the WSDL conversion itself is not implemented and fails
+  with an explicit error (the original's converter is ~1,490 lines
+  plus its wsdl-core dependency).
+- Postman script translation in `bru import postman`: scripts are
+  dropped, as with the original's default; with
+  `--preserve-scripts` each script is reported as a warning instead
+  of being translated (the original's pm.* translator is ~3,300
+  lines).
+- Parts of the OpenAPI converter: the `opencollection` (yml) writer
+  is a subset layout, OpenAPI 3.1-specific constructs, callbacks and
+  links are not converted, and only the first server becomes the
+  `baseUrl` environment variable.
+- `bru docs generate`: the embedded OpenCollection YAML is produced
+  by a subset converter (http/graphql items, folders,
+  environments); the HTML shell, file naming, messages, filtering
+  and exit codes match the original.
+- Writes to global environment variables from scripts are not
+  persisted back to the workspace files (the original persists
+  them).
+- OAuth2 `authorization_code` and `implicit` grants produce no
+  token, exactly as in the original CLI (its prepare-request drops
+  those blocks; no browser is opened). Automatic refresh with a
+  stored refresh token follows the desktop app's semantics, gated
+  on `auto_refresh_token`.
 
-Intentional differences from the original (details in `docs/SPEC.md`
-section 9):
+Proposed exceptions — places where the original has a bug and
+bru-rs deliberately does not reproduce it (details in
+`docs/SPEC.md` section 9):
 
-- Bugs in the original CLI are not reproduced. For example, the
-  original does not send parameters from a `query {}` block; bru-rs
-  sends them.
-- Where the published npm build of `@usebruno/cli` 1.16.0 differs
-  from the Bruno source tree of the same version (JavaScript runner
-  API, OAuth2, cookies, several auth blocks), bru-rs follows the
-  source tree.
-- The JSON report summary follows `getRunnerSummary` from
-  bruno-common (18 fields); the 1.16.0 CLI prints 9 fields and counts
-  assertion failures differently.
-- JUnit output matches the structure of the original; byte-level
-  formatting (attribute order, whitespace) differs.
+- The original does not send parameters from a `query {}` block;
+  bru-rs sends them.
+- The original 1.16.0 cannot parse `params:path` / `params:query`
+  blocks (grammar bug); bru-rs accepts them.
+- Secret variables resolve to `''`; the published 1.16.0 resolves
+  them to the string `null` (the source tree returns `''`).
+
+Other remaining differences from the published 1.16.0 CLI:
+
+- The JSON report's `results[]` entries carry additional fields
+  (name / path / status / runDuration, pre-request and post-response
+  test results) that the 1.16.0 CLI does not emit; the `summary`
+  object is identical.
+- Features that do not exist in the published 1.16.0 at all
+  (`bru.sendRequest`, global environments, `bru import`,
+  `bru docs`, OAuth2 token fetching, the cookie jar, `bru.runner`)
+  follow the Bruno source tree, which is the only specification
+  for them.
 
 ## Benchmark
 

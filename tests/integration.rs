@@ -265,7 +265,17 @@ fn all_passing_run_exits_zero() {
     let dir = stage_collection("pass", &[]);
     let out = run_bru(&dir, &["run", "02-post-json.bru", "--env", "local"]);
     assert_eq!(out.status, Some(0), "stdout:\n{}", out.stdout);
-    assert!(out.stdout.contains("✓ PASS"), "stdout:\n{}", out.stdout);
+    // The console summary is the published CLI 1.16.0's three lines.
+    assert!(
+        out.stdout.contains("Requests:    1 passed, 1 total"),
+        "stdout:\n{}",
+        out.stdout
+    );
+    assert!(
+        out.stdout.contains("Assertions:  4 passed, 4 total"),
+        "stdout:\n{}",
+        out.stdout
+    );
 }
 
 #[test]
@@ -600,11 +610,14 @@ fn final_collection_scripts_auth_and_runner_control() {
     }
 
     // Scripted request: 2 tests + 1 post-response test, all passing.
+    // The JSON summary is the @usebruno/cli 1.16.0 shape: exactly the
+    // 9 fields of the CLI's reporters/json.js, with pre-request,
+    // tests and post-response test results all counted as tests.
     let summary = &report["summary"];
-    assert_eq!(summary["totalTests"], 2);
-    assert_eq!(summary["passedTests"], 2);
-    assert_eq!(summary["totalPostResponseTests"], 1);
-    assert_eq!(summary["passedPostResponseTests"], 1);
+    assert_eq!(summary.as_object().unwrap().len(), 9, "summary: {summary}");
+    assert_eq!(summary["totalTests"], 3);
+    assert_eq!(summary["passedTests"], 3);
+    assert_eq!(summary["failedTests"], 0);
 
     // OAuth2 token was fetched once and reused for both requests.
     assert_eq!(oauth_token_hits() - hits_before, 1);
@@ -664,21 +677,243 @@ fn junit_report_includes_js_test_cases() {
 }
 
 #[test]
-fn import_and_docs_are_explicitly_unimplemented() {
-    let dir = stage_final_collection("unimpl");
-    for cmd in ["import", "docs"] {
-        let out = Command::new(env!("CARGO_BIN_EXE_bru"))
-            .args([cmd])
-            .current_dir(&dir)
-            .output()
-            .expect("failed to run bru binary");
-        assert_eq!(out.status.code(), Some(255), "cmd {cmd}");
-        let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
-        assert!(
-            stderr.contains("not implemented in bru-rs"),
-            "cmd {cmd} stderr:\n{stderr}"
-        );
+fn import_openapi_and_docs_generate() {
+    // `bru import` with no type: the original's validation error.
+    let dir = stage_final_collection("importdocs");
+    let out = Command::new(env!("CARGO_BIN_EXE_bru"))
+        .args(["import"])
+        .current_dir(&dir)
+        .output()
+        .expect("failed to run bru binary");
+    assert_eq!(out.status.code(), Some(1));
+    let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+    assert!(
+        stderr.contains("Import type must be one of: openapi, wsdl, postman"),
+        "stderr:\n{stderr}"
+    );
+
+    // OpenAPI import (bru format) produces a runnable collection.
+    let spec = dir.join("spec.json");
+    fs::write(
+        &spec,
+        r#"{
+  "openapi": "3.0.0",
+  "info": {"title": "Imported API", "version": "1.0.0"},
+  "servers": [{"url": "https://example.com"}],
+  "paths": {
+    "/ping": {
+      "get": {
+        "summary": "Ping",
+        "tags": ["Misc"],
+        "responses": {"200": {"description": "OK"}}
+      }
     }
+  }
+}"#,
+    )
+    .unwrap();
+    let out_dir = dir.join("out");
+    fs::create_dir_all(&out_dir).unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_bru"))
+        .args([
+            "import",
+            "openapi",
+            "--source",
+            spec.to_str().unwrap(),
+            "--output",
+            out_dir.to_str().unwrap(),
+            "--collection-format",
+            "bru",
+        ])
+        .current_dir(&dir)
+        .output()
+        .expect("failed to run bru binary");
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "stdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let imported = out_dir.join("Imported API");
+    assert!(imported.join("bruno.json").exists(), "bruno.json written");
+    let req = imported.join("Misc").join("Ping.bru");
+    let req_text = fs::read_to_string(&req).expect("request file written");
+    assert!(req_text.contains("url: {{baseUrl}}/ping"), "request:\n{req_text}");
+    assert!(
+        imported.join("environments").join("Environment 1.bru").exists(),
+        "environment written"
+    );
+
+    // `bru docs generate` in the fixture collection writes the
+    // documentation HTML with the CDN renderer references.
+    let out = Command::new(env!("CARGO_BIN_EXE_bru"))
+        .args(["docs", "generate"])
+        .current_dir(&dir)
+        .output()
+        .expect("failed to run bru binary");
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "stdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let docs = fs::read_dir(&dir)
+        .unwrap()
+        .flatten()
+        .map(|e| e.path())
+        .find(|p| p.file_name().unwrap().to_string_lossy().ends_with("-documentation.html"))
+        .expect("documentation html written");
+    let html = fs::read_to_string(&docs).unwrap();
+    assert!(html.contains("https://cdn.usebruno.com/api-docs/api-docs.css"), "html head");
+    assert!(html.contains("const collectionData = "), "embedded data");
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn send_request_from_script() {
+    ensure_server();
+    let dir = std::env::temp_dir().join(format!("bru-rs-it-{}-sendreq", std::process::id()));
+    if dir.exists() {
+        fs::remove_dir_all(&dir).unwrap();
+    }
+    fs::create_dir_all(dir.join("environments")).unwrap();
+    fs::write(
+        dir.join("bruno.json"),
+        r#"{"name":"sendreq","version":"1","type":"collection"}"#,
+    )
+    .unwrap();
+    fs::write(
+        dir.join("environments/local.bru"),
+        "vars {\n  baseUrl: http://127.0.0.1:18741\n}\n",
+    )
+    .unwrap();
+    fs::write(
+        dir.join("01-send.bru"),
+        r#"meta {
+  name: Send Request
+  type: http
+  seq: 1
+}
+
+get {
+  url: {{baseUrl}}/echo
+  body: none
+  auth: none
+}
+
+tests {
+  const res = await bru.sendRequest(bru.getEnvVar("baseUrl") + "/echo?via=sendRequest");
+  test("sendRequest returns the response", function() {
+    expect(res.status).to.equal(200);
+    expect(res.data.query.via).to.equal("sendRequest");
+  });
+  bru.sendRequest(bru.getEnvVar("baseUrl") + "/status/404", function(err, res2) {
+    test("sendRequest callback receives the error", function() {
+      expect(err.status).to.equal(404);
+      expect(res2).to.equal(null);
+    });
+  });
+}
+"#,
+    )
+    .unwrap();
+    let out = run_bru(&dir, &["run", "--env", "local", "-o", "report.json", "-f", "json"]);
+    assert_eq!(
+        out.status,
+        Some(0),
+        "stdout:\n{}\nstderr:\n{}",
+        out.stdout, out.stderr
+    );
+    let report = out.report.expect("JSON report was written");
+    assert_eq!(report["summary"]["totalTests"], 2);
+    assert_eq!(report["summary"]["passedTests"], 2);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn global_environment_from_workspace() {
+    ensure_server();
+    let ws = std::env::temp_dir().join(format!("bru-rs-it-{}-ws", std::process::id()));
+    if ws.exists() {
+        fs::remove_dir_all(&ws).unwrap();
+    }
+    let col = ws.join("col");
+    fs::create_dir_all(col.join("environments")).unwrap();
+    fs::create_dir_all(ws.join("environments")).unwrap();
+    fs::write(ws.join("workspace.yml"), "name: Test Workspace\n").unwrap();
+    fs::write(
+        ws.join("environments/global1.yml"),
+        "name: global1\nvariables:\n  - name: gval\n    value: from-global-env\n    enabled: true\n    type: text\n",
+    )
+    .unwrap();
+    fs::write(
+        col.join("bruno.json"),
+        r#"{"name":"wscol","version":"1","type":"collection"}"#,
+    )
+    .unwrap();
+    fs::write(
+        col.join("environments/local.bru"),
+        "vars {\n  baseUrl: http://127.0.0.1:18741\n}\n",
+    )
+    .unwrap();
+    fs::write(
+        col.join("01-global.bru"),
+        r#"meta {
+  name: Global Env
+  type: http
+  seq: 1
+}
+
+get {
+  url: {{baseUrl}}/echo?g={{gval}}
+  body: none
+  auth: none
+}
+
+assert {
+  res.body.query.g: eq from-global-env
+}
+"#,
+    )
+    .unwrap();
+    let out = run_bru(
+        &col,
+        &["run", "--env", "local", "--global-env", "global1", "-o", "report.json", "-f", "json"],
+    );
+    assert_eq!(
+        out.status,
+        Some(0),
+        "stdout:\n{}\nstderr:\n{}",
+        out.stdout, out.stderr
+    );
+
+    // --global-env outside any workspace: exit code 12.
+    let plain = std::env::temp_dir().join(format!("bru-rs-it-{}-nows", std::process::id()));
+    if plain.exists() {
+        fs::remove_dir_all(&plain).unwrap();
+    }
+    fs::create_dir_all(plain.join("environments")).unwrap();
+    fs::write(
+        plain.join("bruno.json"),
+        r#"{"name":"plain","version":"1","type":"collection"}"#,
+    )
+    .unwrap();
+    fs::write(
+        plain.join("environments/local.bru"),
+        "vars {\n  baseUrl: http://127.0.0.1:18741\n}\n",
+    )
+    .unwrap();
+    fs::write(
+        plain.join("01-a.bru"),
+        "meta {\n  name: A\n  type: http\n  seq: 1\n}\n\nget {\n  url: {{baseUrl}}/echo\n  body: none\n  auth: none\n}\n",
+    )
+    .unwrap();
+    let out = run_bru(&plain, &["run", "--env", "local", "--global-env", "global1"]);
+    assert_eq!(out.status, Some(12), "stdout:\n{}\nstderr:\n{}", out.stdout, out.stderr);
+    let _ = fs::remove_dir_all(&ws);
+    let _ = fs::remove_dir_all(&plain);
 }
 
 #[test]
@@ -741,8 +976,13 @@ fn digest_and_awsv4_auth_round_trip() {
         out.stdout
     );
     let html = fs::read_to_string(dir.join("report.html")).expect("html report written");
+    // The HTML reporter is the CLI 1.16.0 construction: the bundled
+    // Vue/naive-ui template with the results JSON injected in place
+    // of the __RESULTS_JSON__ placeholder.
+    assert!(html.contains("Bruno run dashboard"), "html missing template");
+    assert!(!html.contains("__RESULTS_JSON__"), "placeholder not replaced");
     assert!(html.contains("Digest Round Trip"), "html missing digest request");
     assert!(html.contains("AWSv4 Signed Echo"), "html missing awsv4 request");
-    assert!(html.contains("Passed"), "html missing summary");
+    assert!(html.contains("\"totalRequests\""), "html missing summary json");
     let _ = fs::remove_dir_all(&dir);
 }
