@@ -1737,6 +1737,21 @@ impl<'a> Executor<'a> {
         let roots = crate::collection::tree_path(self.collection, &item.pathname);
         let root_refs: Vec<Option<&RootData>> = roots.clone();
 
+        // Files with a `params:path` / `params:query` block never
+        // execute in the published CLI 1.16.0: its bundled
+        // @usebruno/lang 0.12.0 grammar cannot parse them, the CLI's
+        // bruToJson wrapper turns the parse failure into a rejected
+        // promise, and run-single-request then fails the request with
+        // exactly this message. Reproduced by design (docs/SPEC.md
+        // §9.1); the request counts as failed and the run exits 1.
+        if item.params_rejected {
+            let msg = "Cannot read properties of undefined (reading 'headers')".to_string();
+            print_error_line(&rel, &msg);
+            result.error = Some(msg);
+            result.run_duration = started.elapsed().as_secs_f64();
+            return result;
+        }
+
         // Combined scripts (mergeScripts in prepare-request.js): the
         // pre-request chain is always collection → folders → request.
         // Post-response and tests follow bruno.json `scripts.flow`:
@@ -1994,14 +2009,25 @@ impl<'a> Executor<'a> {
                     .as_ref()
                     .map(|(_, _, placement)| placement == "queryparams")
                     .unwrap_or(false);
+            // `query {}` block pairs are parsed and interpolated but
+            // never applied to the URL: the published CLI 1.16.0's
+            // prepare-request has no code that applies them (only
+            // `params:query` pairs would be applied, and files using
+            // those are rejected before execution — see §9.1). This
+            // reproduces the original bug by design.
             let has_query_params = item
                 .request
                 .params
                 .iter()
-                .any(|p| p.enabled && p.kind == "query");
+                .any(|p| p.enabled && p.kind == "query" && !p.query_block);
             if has_query_params || apikey_query {
                 let mut qp = url.query_pairs_mut();
-                for p in item.request.params.iter().filter(|p| p.enabled && p.kind == "query") {
+                for p in item
+                    .request
+                    .params
+                    .iter()
+                    .filter(|p| p.enabled && p.kind == "query" && !p.query_block)
+                {
                     qp.append_pair(&ctx.interpolate(&p.name), &ctx.interpolate(&p.value));
                 }
                 if apikey_query {

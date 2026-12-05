@@ -19,8 +19,11 @@
 //!     value: x
 //!     disabled: true
 //! ```
-//! Enabled entries only; secret variables enter with value '' (the
-//! yml parser gives secret variables no value). Typed values are
+//! Enabled entries only; secret variables enter with the string
+//! "null", consistent with how the published CLI 1.16.0 resolves
+//! environment-file secrets at interpolation time (docs/SPEC.md
+//! §9.1; the published CLI has no global environments, so consistency
+//! with its env-file behaviour is the spec here). Typed values are
 //! coerced the way the original coerces them (number/boolean parsed,
 //! object/array data parsed as JSON) and then stringified for the
 //! CLI's string variable maps.
@@ -96,7 +99,7 @@ pub fn parse_yaml_env(content: &str) -> Result<(HashMap<String, String>, Option<
                 continue;
             }
             if get("secret").and_then(|v| v.as_bool()).unwrap_or(false) {
-                vars.insert(name.to_string(), String::new());
+                vars.insert(name.to_string(), "null".to_string());
                 continue;
             }
             let value = get("value").map(variable_value).unwrap_or_default();
@@ -169,7 +172,7 @@ mod tests {
         .unwrap();
         assert_eq!(vars.get("host").map(|s| s.as_str()), Some("example.com"));
         assert_eq!(vars.get("retries").map(|s| s.as_str()), Some("3"));
-        assert_eq!(vars.get("api_key").map(|s| s.as_str()), Some(""));
+        assert_eq!(vars.get("api_key").map(|s| s.as_str()), Some("null"));
         assert!(!vars.contains_key("off"));
         assert_eq!(extends, None);
     }

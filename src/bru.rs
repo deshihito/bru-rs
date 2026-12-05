@@ -567,6 +567,11 @@ pub struct ParamPair {
     pub value: String,
     pub enabled: bool,
     pub kind: String, // query | path
+    /// True when this pair came from a `query {}` block (as opposed to
+    /// `params:query`). The published CLI 1.16.0 parses and interpolates
+    /// `query {}` pairs but never applies them to the URL (prepare-request
+    /// has no code for it) — reproduced by design, see docs/SPEC.md §9.1.
+    pub query_block: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -577,6 +582,13 @@ pub struct RequestItem {
     pub req_type: String, // http-request | graphql-request | grpc-request | ws-request
     pub request: RequestData,
     pub pathname: std::path::PathBuf,
+    /// True when the file contains a `params:path` or `params:query`
+    /// block. The published CLI 1.16.0's bundled @usebruno/lang 0.12.0
+    /// grammar cannot reach the `params` rule, so such files never
+    /// execute there: the request fails with "Cannot read properties of
+    /// undefined (reading 'headers')". Reproduced by design, see
+    /// docs/SPEC.md §9.1.
+    pub params_rejected: bool,
 }
 
 /// Convert a parsed request file into a RequestItem (the bruToJson transform).
@@ -589,6 +601,7 @@ pub fn request_item_from_parsed(parsed: &ParsedFile, pathname: std::path::PathBu
         req_type: "http-request".to_string(),
         request: RequestData::default(),
         pathname,
+        params_rejected: parsed.has_block("params:path") || parsed.has_block("params:query"),
     };
     if let Some(pairs) = parsed.dict("meta") {
         for p in pairs {
@@ -654,6 +667,7 @@ pub fn request_item_from_parsed(parsed: &ParsedFile, pathname: std::path::PathBu
                     value: p.value_str().to_string(),
                     enabled: p.enabled,
                     kind: kind.to_string(),
+                    query_block: block == "query",
                 });
             }
         }

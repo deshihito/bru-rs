@@ -255,12 +255,17 @@ fn run_command(args: &[String]) -> ExitCode {
                 for p in vars.iter().filter(|p| p.enabled) {
                     env_vars.insert(p.name.clone(), p.value_str().to_string());
                 }
-                // vars:secret names enter the map with value '' (the
-                // original's envToJson behavior); they take precedence
-                // over same-named plain vars, and --env-var can inject
-                // the real value later.
+                // vars:secret names enter the map with the string
+                // "null": the published CLI 1.16.0's envToJson leaves
+                // the value as JS null, and its interpolation renders
+                // that as the literal text `null` at every site (URL,
+                // headers, body — measured, docs/SPEC.md §9.1). The
+                // ref source tree's '' was NOT followed here, by the
+                // user's drop-in decision. They take precedence over
+                // same-named plain vars, and --env-var can inject the
+                // real value later.
                 for name in &secrets {
-                    env_vars.insert(name.clone(), String::new());
+                    env_vars.insert(name.clone(), "null".to_string());
                 }
                 Ok(())
             }
