@@ -11,6 +11,13 @@ path = "src/main.rs"
 
 [dependencies]
 reqwest = { version = "0.12", default-features = false, features = ["blocking", "rustls-tls", "multipart", "cookies", "http2", "socks"] }
+# Not used directly: this enables cookie_store's `preserve_order`
+# feature for the store inside reqwest's cookie Jar. Without it,
+# cookie_store keeps cookies in HashMaps and the order of the emitted
+# Cookie header changes from run to run; with it, the store is
+# IndexMap-backed and the header follows the order the cookies were
+# set in, as the original's tough-cookie jar does.
+cookie_store = { version = "0.22", features = ["preserve_order"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order"] }
 regex = "1"

@@ -931,6 +931,9 @@ pub struct Executor<'a> {
     /// Shared cookie jar for the whole run (the original keeps one
     /// module-level tough-cookie jar for the CLI process; see
     /// bruno-requests/src/cookies/index.ts). None when --disable-cookies.
+    /// The Cookie header order is the order cookies were set in; that
+    /// determinism comes from cookie_store's `preserve_order` feature,
+    /// enabled via the cookie_store dependency in Cargo.toml.
     cookie_jar: Option<std::sync::Arc<reqwest::cookie::Jar>>,
     system_proxy: SystemProxy,
     /// Built clients cached by their transport configuration signature.
