@@ -17,6 +17,12 @@ pub struct VarContext {
     pub folder_vars: HashMap<String, String>,
     /// environment variables
     pub env_vars: HashMap<String, String>,
+    /// global environment variables (workspace --global-env); the
+    /// lowest-priority scope in the original's interpolate-vars.js
+    /// merge order ({...globalEnv, ...collectionVars, ...envVars, ...})
+    pub global_env_vars: HashMap<String, String>,
+    /// name of the loaded global environment, if any
+    pub global_env_name: Option<String>,
     /// collection variables (vars:pre-request of collection.bru)
     pub collection_vars: HashMap<String, String>,
     /// process env (real env + collection .env file)
@@ -50,7 +56,13 @@ impl VarContext {
         if let Some(v) = self.runtime.get(name) {
             return Some(value_to_string(v));
         }
-        for map in [&self.request_vars, &self.folder_vars, &self.env_vars, &self.collection_vars] {
+        for map in [
+            &self.request_vars,
+            &self.folder_vars,
+            &self.env_vars,
+            &self.collection_vars,
+            &self.global_env_vars,
+        ] {
             if let Some(raw) = map.get(name) {
                 // values may themselves contain {{...}}
                 return Some(self.interpolate_depth(raw, depth + 1));

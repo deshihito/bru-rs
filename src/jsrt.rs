@@ -10,12 +10,13 @@
 //! boundary as JSON in both directions.
 //!
 //! See docs/JS-ENGINE.md for the engine choice and the list of explicitly
-//! unsupported features (e.g. `bru.sendRequest` throws instead of silently
-//! succeeding).
+//! unsupported features. `bru.sendRequest` is supported when the host
+//! supplies a sender (the runner does); without one it fails with an
+//! explicit "not supported" error instead of silently succeeding.
 #![allow(dead_code)]
 
 use serde::Serialize;
-use serde_json::{Map, Value};
+use serde_json::{json, Map, Value};
 use std::time::{Duration, Instant};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -137,6 +138,21 @@ fn value_to_map(v: &Value) -> Map<String, Value> {
     }
 }
 
+/// One `bru.sendRequest()` call handed to the host: the cleaned
+/// request config JSON the script passed (`{url, method, headers,
+/// data, params, timeout, ...}`).
+pub type SendRequestHandler<'a> = dyn Fn(&Value) -> SendOutcome + 'a;
+
+/// The host's result for one sendRequest call. On success `payload`
+/// is the response object (`{status, statusText, headers, data,
+/// responseTime}`); on failure it is `{message, status?, response?}`
+/// where `response` has the success shape when a response was
+/// received (the original's Axios error carries it).
+pub struct SendOutcome {
+    pub ok: bool,
+    pub payload: Value,
+}
+
 /// Run one Bruno script (pre-request, post-response or tests) in a fresh
 /// QuickJS context and return the mutated state.
 ///
@@ -149,6 +165,20 @@ pub fn run_script(
     scopes: ScriptScopes,
     request: Option<&ScriptRequest>,
     response: Option<&ScriptResponse>,
+) -> Result<ScriptOutcome, String> {
+    run_script_with_sender(kind, source, scopes, request, response, None)
+}
+
+/// `run_script` with a host handler for `bru.sendRequest()`. Without
+/// a handler, sendRequest calls are completed with an explicit
+/// "not supported" error, as before.
+pub fn run_script_with_sender(
+    kind: ScriptKind,
+    source: &str,
+    scopes: ScriptScopes,
+    request: Option<&ScriptRequest>,
+    response: Option<&ScriptResponse>,
+    sender: Option<&SendRequestHandler<'_>>,
 ) -> Result<ScriptOutcome, String> {
     let _ = kind; // all three kinds share the same context surface in bruno-js
 
@@ -215,12 +245,48 @@ pub fn run_script(
     //    first throwing job) plus `Runtime::is_job_pending`.
     let mut guard = 0u32;
     loop {
-        let done: bool = context.with(|ctx| {
-            ctx.eval::<bool, _>("globalThis.__bru_done === true")
-                .unwrap_or(true)
+        // Settle any queued bru.sendRequest() calls through the host
+        // handler before checking completion: a fire-and-forget
+        // sendRequest with a callback must still complete (and run
+        // its callback) before the script is considered done, as in
+        // bruno-js.
+        let pending_json: String = context.with(|ctx| {
+            ctx.eval::<String, _>("globalThis.__bru_pending_send_requests()")
+                .unwrap_or_else(|_| "[]".to_string())
         });
-        if done {
-            break;
+        let pending: Vec<Value> =
+            serde_json::from_str(&pending_json).unwrap_or_default();
+        if !pending.is_empty() {
+            for req in &pending {
+                let id = req.get("id").and_then(|v| v.as_i64()).unwrap_or(0);
+                let config = req.get("config").cloned().unwrap_or(Value::Null);
+                let outcome = match sender {
+                    Some(handler) => handler(&config),
+                    None => SendOutcome {
+                        ok: false,
+                        payload: json!({
+                            "message": "bru.sendRequest() is not supported in this script context"
+                        }),
+                    },
+                };
+                let payload_text = outcome.payload.to_string();
+                let call = format!(
+                    "globalThis.__bru_complete_send_request({}, {}, {});",
+                    id,
+                    outcome.ok,
+                    serde_json::to_string(&payload_text).unwrap_or_default()
+                );
+                context.with(|ctx| {
+                    let _ = ctx.eval::<(), _>(call.as_str());
+                });
+            }
+            // Let the completion callbacks / promise reactions run.
+            let _ = context.with(|ctx| ctx.drain_jobs());
+            guard += 1;
+            if guard > 1_000_000 {
+                return Err("script exceeded the job-queue limit".to_string());
+            }
+            continue;
         }
         // Drain all currently queued microtasks / promise reactions.
         if let Err(job_err) = context.with(|ctx| ctx.drain_jobs()) {

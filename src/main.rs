@@ -5,6 +5,10 @@
 
 mod assert;
 mod auth_ext;
+mod color;
+mod docs;
+mod import;
+mod yaml_env;
 mod bru;
 mod collection;
 mod interp;
@@ -34,9 +38,15 @@ const EXIT_ENV_NOT_FOUND: u8 = 6;
 const EXIT_INCORRECT_ENV_OVERRIDE: u8 = 8;
 const EXIT_INCORRECT_OUTPUT_FORMAT: u8 = 9;
 const EXIT_INVALID_FILE: u8 = 10;
+const EXIT_WORKSPACE_NOT_FOUND: u8 = 11;
+const EXIT_GLOBAL_ENV_REQUIRES_WORKSPACE: u8 = 12;
+const EXIT_GLOBAL_ENV_NOT_FOUND: u8 = 13;
 const EXIT_GENERIC: u8 = 255;
 
-const VERSION: &str = env!("CARGO_PKG_VERSION");
+/// The CLI version this binary reproduces. `--version` and the
+/// usage banner print this, exactly as @usebruno/cli 1.16.0 does;
+/// it is deliberately not the crate version.
+const VERSION: &str = "1.16.0";
 
 #[derive(Default, Debug)]
 struct RunArgs {
@@ -48,6 +58,9 @@ struct RunArgs {
     env: Option<String>,
     env_file: Option<String>,
     env_vars: Vec<String>,
+    global_env: Option<String>,
+    global_env_vars: Vec<String>,
+    workspace_path: Option<String>,
     output: Option<String>,
     format: String,
     reporter_json: Option<String>,
@@ -72,8 +85,8 @@ fn print_usage() {
     eprintln!();
     eprintln!("Commands:");
     eprintln!("  run [paths...]    Run one or more requests/folders");
-    eprintln!("  import <type>     Not implemented in bru-rs (see docs/SPEC.md §9)");
-    eprintln!("  docs generate     Not implemented in bru-rs (see docs/SPEC.md §9)");
+    eprintln!("  import <type>     Import a collection from another format (openapi, wsdl, postman)");
+    eprintln!("  docs generate     Generate a standalone HTML documentation page for the collection");
     eprintln!();
     eprintln!("Run `bru run --help` for run options.");
 }
@@ -86,6 +99,9 @@ fn print_run_help() {
     println!("  --env <name>            Environment to use (environments/<name>.bru)");
     println!("  --env-file <path>       Path to environment file (.bru)");
     println!("  --env-var <name=value>  Overwrite a single environment variable (repeatable)");
+    println!("  --global-env <name>     Global environment name (requires collection to be in a workspace)");
+    println!("  --global-env-var <name=value>  Overwrite a single global environment variable (repeatable)");
+    println!("  --workspace-path <path> Path to workspace directory (auto-detected if not provided)");
     println!("  -o, --output <path>     Path to write file results to");
     println!("  -f, --format <format>   Output format: \"json\" (default), \"junit\" or \"html\"");
     println!("  --reporter-json <path>  Path to write json file results to");
@@ -136,6 +152,9 @@ fn parse_run_args(args: &[String]) -> Result<RunArgs, String> {
             "--env" => out.env = Some(take_value(&mut i)?),
             "--env-file" => out.env_file = Some(take_value(&mut i)?),
             "--env-var" => out.env_vars.push(take_value(&mut i)?),
+            "--global-env" => out.global_env = Some(take_value(&mut i)?),
+            "--global-env-var" => out.global_env_vars.push(take_value(&mut i)?),
+            "--workspace-path" => out.workspace_path = Some(take_value(&mut i)?),
             "-o" | "--output" => out.output = Some(take_value(&mut i)?),
             "-f" | "--format" => out.format = take_value(&mut i)?,
             "--reporter-json" => out.reporter_json = Some(take_value(&mut i)?),
@@ -160,8 +179,7 @@ fn parse_run_args(args: &[String]) -> Result<RunArgs, String> {
             "--http2" => out.http2 = true,
             "--client-cert-config" => out.client_cert_config = Some(take_value(&mut i)?),
             // Accepted but not applicable to the Rust implementation:
-            "--global-env" | "--global-env-var" | "--workspace-path"
-            | "--reporter-skip-headers" => {
+            "--reporter-skip-headers" => {
                 let _ = take_value(&mut i)?;
                 eprintln!("[bru-rs] note: option {flag} is not supported in v1 and was ignored");
             }
@@ -203,7 +221,10 @@ fn run_command(args: &[String]) -> ExitCode {
     let collection = match load_collection(&cwd) {
         Ok(c) => c,
         Err(LoadError::NotInCollection) => {
-            return fail("You can run only at the root of a collection", EXIT_NOT_IN_COLLECTION);
+            return fail(
+                &color::red("You can run only at the root of a collection"),
+                EXIT_NOT_IN_COLLECTION,
+            );
         }
         Err(LoadError::Io(e)) => return fail(&e, EXIT_GENERIC),
     };
@@ -223,7 +244,10 @@ fn run_command(args: &[String]) -> ExitCode {
     let mut env_vars: HashMap<String, String> = HashMap::new();
     let mut load_env_from = |path: &Path, display: &str| -> Result<(), ExitCode> {
         let content = std::fs::read_to_string(path).map_err(|_| {
-            eprintln!("Failed to parse environment file: could not read {display}");
+            eprintln!(
+                "{}",
+                color::red(&format!("Failed to parse environment file: could not read {display}"))
+            );
             ExitCode::from(EXIT_INVALID_FILE)
         })?;
         match parse_env_file(&content) {
@@ -241,7 +265,10 @@ fn run_command(args: &[String]) -> ExitCode {
                 Ok(())
             }
             Err(e) => {
-                eprintln!("Failed to parse environment file: {e}");
+                eprintln!(
+                    "{}",
+                    color::red(&format!("Failed to parse environment file: {e}"))
+                );
                 Err(ExitCode::from(EXIT_INVALID_FILE))
             }
         }
@@ -265,7 +292,11 @@ fn run_command(args: &[String]) -> ExitCode {
                 && !name.contains('\\')
                 && Path::new(&name).file_name().map(|f| f == name.as_str()).unwrap_or(false);
             if !is_safe {
-                eprintln!("Ignoring invalid default environment name: {name}");
+                eprintln!(
+                    "{}{}",
+                    color::yellow("Ignoring invalid default environment name: "),
+                    color::dim(&name)
+                );
             } else {
                 let path = cwd.join("environments").join(format!("{name}.bru"));
                 if path.exists() {
@@ -274,10 +305,15 @@ fn run_command(args: &[String]) -> ExitCode {
                     {
                         return code;
                     }
-                    println!("Using default environment: {name}");
+                    println!(
+                        "{}",
+                        color::dim(&format!("Using default environment: {name}"))
+                    );
                 } else {
                     eprintln!(
-                        "Configured default environment not found: environments/{name}.bru"
+                        "{}{}",
+                        color::yellow("Configured default environment not found: "),
+                        color::dim(&format!("environments/{name}.bru"))
                     );
                 }
             }
@@ -286,7 +322,14 @@ fn run_command(args: &[String]) -> ExitCode {
     if let Some(env_file) = &opts.env_file {
         let path = cwd.join(env_file);
         if !path.exists() {
-            return fail(&format!("Environment file not found: {env_file}"), EXIT_ENV_NOT_FOUND);
+            return fail(
+                &format!(
+                    "{}{}",
+                    color::red("Environment file not found: "),
+                    color::dim(env_file)
+                ),
+                EXIT_ENV_NOT_FOUND,
+            );
         }
         if let Err(code) = load_env_from(&path, env_file) {
             return code;
@@ -296,7 +339,11 @@ fn run_command(args: &[String]) -> ExitCode {
         let path = cwd.join("environments").join(format!("{env_name}.bru"));
         if !path.exists() {
             return fail(
-                &format!("Environment file not found: environments/{env_name}.bru"),
+                &format!(
+                    "{}{}",
+                    color::red("Environment file not found: "),
+                    color::dim(&format!("environments/{env_name}.bru"))
+                ),
                 EXIT_ENV_NOT_FOUND,
             );
         }
@@ -311,7 +358,105 @@ fn run_command(args: &[String]) -> ExitCode {
             }
             _ => {
                 return fail(
-                    &format!("Overridable environment variable not correct: use name=value - presented: {v}"),
+                    &format!(
+                        "{}{}",
+                        color::red("Overridable environment variable not correct: use name=value - presented: "),
+                        color::dim(v)
+                    ),
+                    EXIT_INCORRECT_ENV_OVERRIDE,
+                );
+            }
+        }
+    }
+
+    // Global environment (--global-env / --global-env-var /
+    // --workspace-path), following run.js: the workspace is found by
+    // walking up from the collection for workspace.yml (or taken
+    // from --workspace-path), and the environment is the YAML file
+    // <workspace>/environments/<name>.yml. Global variables form the
+    // lowest-priority scope; --global-env-var overrides the file.
+    let mut global_env_vars: HashMap<String, String> = HashMap::new();
+    let mut global_env_name: Option<String> = None;
+    if let Some(genv) = &opts.global_env {
+        let workspace: Option<PathBuf> = match &opts.workspace_path {
+            Some(wp) => {
+                let p = cwd.join(wp);
+                if !p.exists() {
+                    return fail(
+                        &format!(
+                            "{}{}",
+                            color::red("Workspace path not found: "),
+                            color::dim(wp)
+                        ),
+                        EXIT_WORKSPACE_NOT_FOUND,
+                    );
+                }
+                if !p.join("workspace.yml").exists() {
+                    return fail(
+                        &format!(
+                            "{}{}",
+                            color::red("Invalid workspace: workspace.yml not found in "),
+                            color::dim(wp)
+                        ),
+                        EXIT_WORKSPACE_NOT_FOUND,
+                    );
+                }
+                Some(p)
+            }
+            None => {
+                let mut cur: Option<PathBuf> = Some(cwd.clone());
+                let mut found = None;
+                while let Some(p) = cur {
+                    if p.join("workspace.yml").exists() {
+                        found = Some(p);
+                        break;
+                    }
+                    cur = p.parent().map(|x| x.to_path_buf());
+                }
+                found
+            }
+        };
+        let Some(workspace) = workspace else {
+            return fail(
+                &color::red("Workspace not found. Please specify a workspace path using --workspace-path or ensure the collection is inside a workspace directory."),
+                EXIT_GLOBAL_ENV_REQUIRES_WORKSPACE,
+            );
+        };
+        let env_path = workspace.join("environments").join(format!("{genv}.yml"));
+        if !env_path.exists() {
+            eprintln!(
+                "{}{}",
+                color::red("Global environment not found: "),
+                color::dim(&format!("environments/{genv}.yml"))
+            );
+            eprintln!("{}", color::dim(&format!("Workspace: {}", workspace.display())));
+            return ExitCode::from(EXIT_GLOBAL_ENV_NOT_FOUND);
+        }
+        match yaml_env::load_global_env(&workspace.join("environments"), genv) {
+            Ok(vars) => {
+                global_env_vars = vars;
+                global_env_name = Some(genv.clone());
+            }
+            Err(e) => {
+                return fail(
+                    &color::red(&format!("Failed to parse global environment: {e}")),
+                    EXIT_INVALID_FILE,
+                );
+            }
+        }
+    }
+    for v in &opts.global_env_vars {
+        match v.split_once('=') {
+            Some((k, val)) if !k.is_empty() => {
+                global_env_vars.insert(k.to_string(), val.to_string());
+            }
+            _ => {
+                return fail(
+                    &format!(
+                        "{}{}",
+                        color::red("Overridable global environment variable not correct: use name=value - presented: "),
+                        color::dim(v)
+                    ),
                     EXIT_INCORRECT_ENV_OVERRIDE,
                 );
             }
@@ -322,18 +467,22 @@ fn run_command(args: &[String]) -> ExitCode {
     if !["json", "junit", "html"].contains(&opts.format.as_str()) {
         return fail("Format must be one of \"json\", \"junit\" or \"html\"", EXIT_INCORRECT_OUTPUT_FORMAT);
     }
-    let mut formats: Vec<(String, String)> = Vec::new();
+    // (format, path, from --output): the published CLI's
+    // "Wrote results to ..." line is used for --output; the
+    // --reporter-* flags (which 1.16.0 does not have) keep the
+    // ref tree's "Wrote <format> results to ..." line.
+    let mut formats: Vec<(String, String, bool)> = Vec::new();
     if let Some(o) = &opts.output {
-        formats.push((opts.format.clone(), o.clone()));
+        formats.push((opts.format.clone(), o.clone(), true));
     }
     if let Some(p) = &opts.reporter_json {
-        formats.push(("json".to_string(), p.clone()));
+        formats.push(("json".to_string(), p.clone(), false));
     }
     if let Some(p) = &opts.reporter_junit {
-        formats.push(("junit".to_string(), p.clone()));
+        formats.push(("junit".to_string(), p.clone(), false));
     }
     if let Some(p) = &opts.reporter_html {
-        formats.push(("html".to_string(), p.clone()));
+        formats.push(("html".to_string(), p.clone(), false));
     }
 
     // paths
@@ -353,6 +502,22 @@ fn run_command(args: &[String]) -> ExitCode {
         resolved_paths.push(normalized);
     }
     let root_normalized = normalize_path(&cwd);
+
+    // run.js prints a yellow header per target before running:
+    // "Running Request" for a file, "Running Folder" for a folder,
+    // "Running Folder Recursively" for a recursive folder run (the
+    // string itself ends with a space and a newline; console.log
+    // adds the second newline).
+    for p in &resolved_paths {
+        let label = if p.is_file() {
+            "Running Request"
+        } else if recursive {
+            "Running Folder Recursively"
+        } else {
+            "Running Folder"
+        };
+        println!("{}", color::yellow(&format!("{label} \n")));
+    }
 
     let mut items = get_call_stack(&collection, &resolved_paths, recursive);
     // get_call_stack compares against collection.root_path; ensure root path match
@@ -408,7 +573,9 @@ fn run_command(args: &[String]) -> ExitCode {
         let path = cwd.join(cfg_path);
         if !path.exists() {
             return fail(
-                &format!("Client Certificate Config file \"{cfg_path}\" does not exist."),
+                &color::red(&format!(
+                    "Client Certificate Config file \"{cfg_path}\" does not exist."
+                )),
                 EXIT_FILE_NOT_FOUND,
             );
         }
@@ -424,13 +591,15 @@ fn run_command(args: &[String]) -> ExitCode {
                     if let Some(certs) = v.get("certs").and_then(|c| c.as_array()) {
                         cli_client_certs =
                             certs.iter().filter_map(ClientCertConfig::from_json).collect();
-                        println!("Client certificates has been added");
+                        println!("{}", color::green("Client certificates has been added"));
                     }
                 }
             }
             Err(e) => {
                 return fail(
-                    &format!("Failed to parse Client Certificate Config JSON: {e}"),
+                    &color::red(&format!(
+                        "Failed to parse Client Certificate Config JSON: {e}"
+                    )),
                     EXIT_INVALID_FILE,
                 );
             }
@@ -455,6 +624,8 @@ fn run_command(args: &[String]) -> ExitCode {
     let base_ctx = VarContext {
         env_vars,
         process_env,
+        global_env_vars,
+        global_env_name,
         ..Default::default()
     };
     let mut executor = Executor::new(
@@ -474,11 +645,7 @@ fn run_command(args: &[String]) -> ExitCode {
 
     let mut results: Vec<RunResult> = Vec::new();
     let delay_ms = opts.delay.filter(|d| !d.is_nan() && *d > 0.0);
-    if opts.delay.map(|d| d.is_nan()).unwrap_or(false) {
-        // mirrors the original message printed before the second request;
-        // printed once up front instead
-        eprintln!("Ignoring delay because it's not a valid number.");
-    }
+    let delay_invalid = opts.delay.map(|d| d.is_nan()).unwrap_or(false);
 
     let items_len = items.len();
     let mut idx = 0usize;
@@ -488,11 +655,21 @@ fn run_command(args: &[String]) -> ExitCode {
         if !is_first {
             if let Some(d) = delay_ms {
                 println!(
-                    "Waiting for {}ms or {:.3}s before next request.",
-                    d as i64,
-                    d / 1000.0
+                    "{}",
+                    color::yellow(&format!(
+                        "Waiting for {}ms or {:.3}s before next request.",
+                        d as i64,
+                        d / 1000.0
+                    ))
                 );
                 std::thread::sleep(std::time::Duration::from_millis(d as u64));
+            } else if delay_invalid {
+                // run.js prints this on stdout, in red, before every
+                // request after the first when --delay is not a number.
+                println!(
+                    "{}",
+                    color::red("Ignoring delay because it's not a valid number.")
+                );
             }
         }
         is_first = false;
@@ -525,10 +702,13 @@ fn run_command(args: &[String]) -> ExitCode {
                 results.push(skipped_result(r, &collection.root_path, "bail"));
             }
             println!(
-                "\nBail: Stopping run, {} in \"{}\". Remaining {} request(s) skipped.",
-                reason,
-                name,
-                remaining.len()
+                "\n{}",
+                color::orange(&format!(
+                    "Bail: Stopping run, {} in \"{}\". Remaining {} request(s) skipped.",
+                    reason,
+                    name,
+                    remaining.len()
+                ))
             );
             break;
         }
@@ -573,29 +753,45 @@ fn run_command(args: &[String]) -> ExitCode {
     let summary = print_run_summary(&results, unsupported_count);
     if !results.is_empty() {
         let total_time: u64 = results.iter().map(|r| r.response_time).sum();
-        println!("Ran all requests - {total_time} ms");
+        println!(
+            "{}",
+            color::dim_grey(&format!("Ran all requests - {total_time} ms"))
+        );
     }
 
     // reports
     let mut exit = ExitCode::SUCCESS;
-    for (format, path) in &formats {
+    for (format, path, from_output) in &formats {
         let report_path = cwd.join(path);
         let dir = report_path.parent().map(|p| p.to_path_buf()).unwrap_or_default();
         if !dir.as_os_str().is_empty() && !dir.exists() {
-            eprintln!("Output directory {} does not exist", dir.display());
+            eprintln!(
+                "{}",
+                color::red(&format!("Output directory {} does not exist", dir.display()))
+            );
             return ExitCode::from(EXIT_MISSING_OUTPUT_DIR);
         }
         let content = match format.as_str() {
-            "json" => make_json_report(&summary, &results),
+            "json" => make_json_report(&results),
             "junit" => make_junit_report(&results),
-            "html" => make_html_report(&summary, &results),
+            "html" => make_html_report(&results),
             _ => continue,
         };
         if let Err(e) = std::fs::write(&report_path, content) {
             eprintln!("Failed to write report {path}: {e}");
             return ExitCode::from(EXIT_GENERIC);
         }
-        println!("Wrote {format} results to {path}");
+        if *from_output {
+            println!(
+                "{}",
+                color::dim_grey(&format!("Wrote results to {path}"))
+            );
+        } else {
+            println!(
+                "{}",
+                color::dim_grey(&format!("Wrote {format} results to {path}"))
+            );
+        }
     }
 
     if summary.has_failures() {
@@ -632,25 +828,8 @@ fn main() -> ExitCode {
     }
     match args[0].as_str() {
         "run" => run_command(&args[1..]),
-        // The original's import command is built on the
-        // @usebruno/converters package (OpenAPI / WSDL / Postman
-        // conversion); porting it is out of scope for bru-rs, so the
-        // command answers explicitly instead of failing obscurely.
-        "import" => {
-            eprintln!(
-                "bru import is not implemented in bru-rs (the original converts OpenAPI/WSDL/Postman collections via @usebruno/converters; see docs/SPEC.md §9)"
-            );
-            ExitCode::from(EXIT_GENERIC)
-        }
-        // The original's docs generate is built on the converters'
-        // brunoToOpenCollection plus bruno-common's generateApiDocsHtml;
-        // same reasoning as import.
-        "docs" => {
-            eprintln!(
-                "bru docs is not implemented in bru-rs (the original generates documentation via @usebruno/converters and @usebruno/common; see docs/SPEC.md §9)"
-            );
-            ExitCode::from(EXIT_GENERIC)
-        }
+        "import" => ExitCode::from(import::import_command(&args[1..])),
+        "docs" => ExitCode::from(docs::docs_command(&args[1..])),
         "--version" | "-v" => {
             println!("{VERSION}");
             ExitCode::SUCCESS

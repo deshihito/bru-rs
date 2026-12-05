@@ -13,7 +13,8 @@ use crate::bru::{Pair, RequestItem, RootData};
 use crate::collection::Collection;
 use crate::interp::{interpolate_json, value_to_string, VarContext};
 use crate::jsrt::{
-    run_script, ScriptKind, ScriptRequest, ScriptResponse, ScriptScopes, ScriptTestResult,
+    run_script_with_sender, ScriptKind, ScriptRequest, ScriptResponse, ScriptScopes,
+    ScriptTestResult, SendOutcome,
 };
 use serde_json::{json, Map, Value};
 use std::collections::HashMap;
@@ -612,10 +613,14 @@ fn scopes_from_ctx(ctx: &VarContext, collection_name: &str) -> ScriptScopes {
         "__name__".to_string(),
         Value::String(collection_name.to_string()),
     );
+    let mut global_env_vars = str_map_to_value_map(&ctx.global_env_vars);
+    if let Some(name) = &ctx.global_env_name {
+        global_env_vars.insert("__name__".to_string(), Value::String(name.clone()));
+    }
     ScriptScopes {
         runtime_vars: ctx.runtime.iter().map(|(k, v)| (k.clone(), v.clone())).collect(),
         env_vars: str_map_to_value_map(&ctx.env_vars),
-        global_env_vars: Map::new(),
+        global_env_vars,
         collection_vars,
         folder_vars: str_map_to_value_map(&ctx.folder_vars),
         request_vars: str_map_to_value_map(&ctx.request_vars),
@@ -640,6 +645,9 @@ fn apply_scopes(ctx: &mut VarContext, scopes: &ScriptScopes) {
         .map(|(k, v)| (k.clone(), v.clone()))
         .collect();
     ctx.env_vars = value_map_to_str_map(&scopes.env_vars);
+    let mut genv = value_map_to_str_map(&scopes.global_env_vars);
+    genv.remove("__name__");
+    ctx.global_env_vars = genv;
     let mut coll = value_map_to_str_map(&scopes.collection_vars);
     coll.remove("__name__");
     ctx.collection_vars = coll;
@@ -659,22 +667,44 @@ fn wrap_segments(segments: &[&str]) -> String {
         .join("\n")
 }
 
-/// Print JS test results like logResults in run-single-request.js.
-fn print_test_results(title: &str, results: &[TestResultEntry]) {
+/// Print JS test results like the published CLI 1.16.0's
+/// run-single-request.js: no section header — a pass is a green
+/// check plus a dim message, a failure is a red cross plus a red
+/// message and a red error line. (The ref source tree prints a
+/// dim title line; the published CLI does not, and the published
+/// CLI is the oracle for console output.)
+fn print_test_results(_title: &str, results: &[TestResultEntry]) {
     if results.is_empty() {
         return;
     }
-    println!("{title}");
     for r in results {
         if r.status == "pass" {
-            println!("   ✓ {}", r.description);
+            println!(
+                "{}{}",
+                crate::color::green("   ✓ "),
+                crate::color::dim(&r.description)
+            );
         } else {
-            println!("   ✕ {}", r.description);
+            println!(
+                "{}{}",
+                crate::color::red("   ✕ "),
+                crate::color::red(&r.description)
+            );
             if let Some(e) = &r.error {
-                println!("      {e}");
+                println!("{}", crate::color::red(&format!("      {e}")));
             }
         }
     }
+}
+
+/// Print a request error the way run-single-request.js does:
+/// the path in red, the parenthesised message dim.
+fn print_error_line(rel: &str, msg: &str) {
+    println!(
+        "{}{}",
+        crate::color::red(&strip_extension(rel)),
+        crate::color::dim(&format!(" ({msg})"))
+    );
 }
 
 /// Strip JS comments from a JSON text (the `decomment` package used by
@@ -1242,6 +1272,175 @@ impl<'a> Executor<'a> {
 }
 
 impl<'a> Executor<'a> {
+    /// Perform one `bru.sendRequest()` call from a script, the way
+    /// bruno-requests' createSendRequest does: a fresh client with
+    /// the collection's proxy / TLS / client-certificate settings,
+    /// but NO cookie jar (sendRequest traffic bypasses the shared
+    /// jar in the original too) and no variable interpolation (the
+    /// script is responsible for calling bru.interpolate first).
+    /// Non-2xx responses are failures, matching Axios' default
+    /// validateStatus.
+    pub fn send_script_request(&self, config: &Value) -> SendOutcome {
+        let fail = |message: String, status: Option<u16>, response: Option<Value>| {
+            let mut payload = Map::new();
+            payload.insert("message".into(), json!(message));
+            if let Some(s) = status {
+                payload.insert("status".into(), json!(s));
+            }
+            if let Some(r) = response {
+                payload.insert("response".into(), r);
+            }
+            SendOutcome { ok: false, payload: Value::Object(payload) }
+        };
+        let url_raw = config.get("url").and_then(|v| v.as_str()).unwrap_or("");
+        if url_raw.is_empty() {
+            return fail("bru.sendRequest: url is required".to_string(), None, None);
+        }
+        let mut url = match reqwest::Url::parse(url_raw) {
+            Ok(u) => u,
+            Err(e) => return fail(format!("Invalid URL: {e}"), None, None),
+        };
+        if let Some(params) = config.get("params").and_then(|v| v.as_object()) {
+            let mut qp = url.query_pairs_mut();
+            for (k, v) in params {
+                let val = match v {
+                    Value::String(s) => s.clone(),
+                    other => other.to_string(),
+                };
+                qp.append_pair(k, &val);
+            }
+        }
+        let method_raw = config
+            .get("method")
+            .and_then(|v| v.as_str())
+            .unwrap_or("GET")
+            .to_uppercase();
+        let method = match reqwest::Method::from_bytes(method_raw.as_bytes()) {
+            Ok(m) => m,
+            Err(_) => return fail(format!("Invalid method: {method_raw}"), None, None),
+        };
+
+        // Client: same transport options as client_for, minus the jar.
+        let mut builder = reqwest::blocking::Client::builder();
+        if self.options.insecure {
+            builder = builder.danger_accept_invalid_certs(true);
+        }
+        if let Some(cacert) = &self.options.cacert {
+            if let Ok(pem) = std::fs::read(cacert) {
+                if let Ok(cert) = reqwest::Certificate::from_pem(&pem) {
+                    builder = builder.add_root_certificate(cert);
+                    if self.options.ignore_truststore {
+                        builder = builder.tls_built_in_root_certs(false);
+                    }
+                }
+            }
+        }
+        if let Some(t) = config.get("timeout").and_then(|v| v.as_f64()) {
+            if t > 0.0 {
+                builder = builder.timeout(std::time::Duration::from_millis(t as u64));
+            }
+        }
+        builder = builder.no_proxy();
+        if let Some(proxy_url) = self.resolve_proxy(&url) {
+            let parsed = if url.scheme() == "https" {
+                reqwest::Proxy::https(&proxy_url)
+            } else {
+                reqwest::Proxy::http(&proxy_url)
+            };
+            if let Ok(p) = parsed {
+                builder = builder.proxy(p);
+            }
+        }
+        // Client certificates matched against the target URL, using
+        // an empty variable context (script-time values are already
+        // interpolated by the script itself where needed).
+        let empty_ctx = VarContext::default();
+        let certs = self.all_client_certs();
+        if let Some(idx) = self.matching_cert(&certs, url_raw, &empty_ctx) {
+            if let Some(identity) = self.build_identity(&certs[idx], &empty_ctx) {
+                builder = builder.identity(identity);
+            }
+        }
+        let client = match builder.build() {
+            Ok(c) => c,
+            Err(e) => return fail(e.to_string(), None, None),
+        };
+
+        let mut req = client.request(method, url);
+        let mut has_content_type = false;
+        if let Some(headers) = config.get("headers").and_then(|v| v.as_object()) {
+            for (k, v) in headers {
+                let val = match v {
+                    Value::String(s) => s.clone(),
+                    other => other.to_string(),
+                };
+                if k.eq_ignore_ascii_case("content-type") {
+                    has_content_type = true;
+                }
+                req = req.header(k.clone(), val);
+            }
+        }
+        if let Some(data) = config.get("data") {
+            if !data.is_null() {
+                match data {
+                    Value::String(s) => {
+                        req = req.body(s.clone());
+                    }
+                    other => {
+                        if !has_content_type {
+                            req = req.header("Content-Type", "application/json");
+                        }
+                        req = req.body(other.to_string());
+                    }
+                }
+            }
+        }
+
+        let started = Instant::now();
+        let resp = match req.send() {
+            Ok(r) => r,
+            Err(e) => return fail(e.to_string(), None, None),
+        };
+        let elapsed = started.elapsed().as_millis() as u64;
+        let status = resp.status().as_u16();
+        let status_text = resp
+            .status()
+            .canonical_reason()
+            .unwrap_or("")
+            .to_string();
+        let mut headers_map = Map::new();
+        let mut content_type = String::new();
+        for (name, value) in resp.headers().iter() {
+            let v = value.to_str().unwrap_or("").to_string();
+            if name.as_str().eq_ignore_ascii_case("content-type") {
+                content_type = v.clone();
+            }
+            headers_map.insert(name.as_str().to_string(), json!(v));
+        }
+        let text = resp.text().unwrap_or_default();
+        let data: Value = if content_type.contains("json") {
+            serde_json::from_str::<Value>(&text).unwrap_or_else(|_| json!(text))
+        } else {
+            json!(text)
+        };
+        let mut response_obj = Map::new();
+        response_obj.insert("status".into(), json!(status));
+        response_obj.insert("statusText".into(), json!(status_text));
+        response_obj.insert("headers".into(), Value::Object(headers_map));
+        response_obj.insert("data".into(), data);
+        response_obj.insert("responseTime".into(), json!(elapsed));
+        let response = Value::Object(response_obj);
+        if (200..=299).contains(&status) {
+            SendOutcome { ok: true, payload: response }
+        } else {
+            fail(
+                format!("Request failed with status code {status}"),
+                Some(status),
+                Some(response),
+            )
+        }
+    }
+
     fn next_uid(&mut self) -> String {
         self.uid_counter += 1;
         // nanoid-shaped placeholder id (21 chars)
@@ -1278,9 +1477,18 @@ impl<'a> Executor<'a> {
                 .map(|v| ctx.interpolate(v))
                 .filter(|s| !s.is_empty())
         };
-        if get("auto_fetch_token").as_deref() == Some("false") {
-            return Ok(None);
+        // prepare-request.js copies an oauth2 block onto the request
+        // only for client_credentials and password grants. For
+        // authorization_code and implicit the CLI sets nothing: no
+        // browser is opened, no URL is printed, no error is raised —
+        // the request simply runs without an OAuth2 token. Match
+        // that exactly.
+        match get("grant_type").as_deref() {
+            Some("client_credentials") | Some("password") => {}
+            _ => return Ok(None),
         }
+        let auto_fetch = get("auto_fetch_token").as_deref() != Some("false");
+        let auto_refresh = get("auto_refresh_token").as_deref() == Some("true");
         let cfg = oauth2::OAuth2Config {
             grant_type: get("grant_type").unwrap_or_default(),
             access_token_url: get("access_token_url").unwrap_or_default(),
@@ -1324,17 +1532,53 @@ impl<'a> Executor<'a> {
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_millis() as i64)
             .unwrap_or(0);
-        let token_resp = match self
-            .oauth2_cache
-            .get(&cache_key)
-            .filter(|t| !t.is_expired(now_ms))
-        {
-            Some(t) => t.clone(),
+        let client = reqwest::blocking::Client::builder()
+            .danger_accept_invalid_certs(self.options.insecure)
+            .build()
+            .map_err(|e| e.to_string())?;
+        let cached = self.oauth2_cache.get(&cache_key).cloned();
+        let token_resp = match cached {
+            Some(t) if !t.is_expired(now_ms) => t,
+            Some(t) => {
+                // Expired cached credential. The CLI itself never
+                // reads autoRefreshToken: it deletes the credential
+                // and refetches via the original grant (or, with
+                // autoFetchToken=false, returns the expired token).
+                // The refresh_token grant below follows the desktop
+                // app's refreshOauth2Token, which is the semantics
+                // the auto_refresh_token flag promises in the .bru
+                // schema: only when the flag is set and a refresh
+                // token is stored; on failure the stored credential
+                // is dropped and the full grant re-runs.
+                let refreshed = if auto_refresh {
+                    t.refresh_token.as_ref().and_then(|rt| {
+                        let mut rcfg = cfg.clone();
+                        rcfg.grant_type = "refresh_token".to_string();
+                        rcfg.refresh_token = Some(rt.clone());
+                        oauth2::fetch_oauth2_token(&rcfg, &client).ok()
+                    })
+                } else {
+                    None
+                };
+                match refreshed {
+                    Some(nt) => {
+                        self.oauth2_cache.insert(cache_key.clone(), nt.clone());
+                        nt
+                    }
+                    None if auto_fetch => {
+                        let nt = oauth2::fetch_oauth2_token(&cfg, &client)?;
+                        self.oauth2_cache.insert(cache_key.clone(), nt.clone());
+                        nt
+                    }
+                    None => t, // auto_fetch=false: expired token used as-is
+                }
+            }
             None => {
-                let client = reqwest::blocking::Client::builder()
-                    .danger_accept_invalid_certs(self.options.insecure)
-                    .build()
-                    .map_err(|e| e.to_string())?;
+                if !auto_fetch {
+                    // No stored credential and autoFetchToken=false:
+                    // the CLI returns null — no token is applied.
+                    return Ok(None);
+                }
                 let t = oauth2::fetch_oauth2_token(&cfg, &client)?;
                 self.oauth2_cache.insert(cache_key, t.clone());
                 t
@@ -1653,7 +1897,7 @@ impl<'a> Executor<'a> {
                 body: initial_body,
             };
             let scopes = scopes_from_ctx(&ctx, &self.collection.name);
-            match run_script(ScriptKind::PreRequest, &pre_script, scopes, Some(&sreq), None) {
+            match run_script_with_sender(ScriptKind::PreRequest, &pre_script, scopes, Some(&sreq), None, Some(&|cfg: &Value| self.send_script_request(cfg))) {
                 Ok(out) => {
                     for line in &out.console_output {
                         println!("{line}");
@@ -1661,6 +1905,7 @@ impl<'a> Executor<'a> {
                     apply_scopes(&mut ctx, &out.scopes);
                     self.base_ctx.runtime.clone_from(&ctx.runtime);
                     self.base_ctx.env_vars.clone_from(&ctx.env_vars);
+                    self.base_ctx.global_env_vars.clone_from(&ctx.global_env_vars);
                     result.pre_request_test_results = script_tests_to_entries(&out.test_results);
                     if out.next_request.is_some() {
                         result.next_request = out.next_request.clone();
@@ -1696,9 +1941,9 @@ impl<'a> Executor<'a> {
                 Err(e) => {
                     // Pre-request script errors are request errors in
                     // the original (early return, status 'error').
-                    eprintln!("[{rel}] Pre-request script error:");
+                    eprintln!("{}", crate::color::red(&format!("[{rel}] Pre-request script error:")));
                     eprintln!("{e}");
-                    println!("{} ({})", strip_extension(&rel), e);
+                    print_error_line(&rel, &e);
                     result.error = Some(e);
                     result.run_duration = started.elapsed().as_secs_f64();
                     return result;
@@ -1731,20 +1976,36 @@ impl<'a> Executor<'a> {
             Ok(u) => u,
             Err(e) => {
                 let msg = format!("Invalid URL: {e}");
-                println!("{} ({})", strip_extension(&rel), msg);
+                print_error_line(&rel, &msg);
                 result.error = Some(msg);
                 result.run_duration = started.elapsed().as_secs_f64();
                 return result;
             }
         };
         {
-            let mut qp = url.query_pairs_mut();
-            for p in item.request.params.iter().filter(|p| p.enabled && p.kind == "query") {
-                qp.append_pair(&ctx.interpolate(&p.name), &ctx.interpolate(&p.value));
-            }
-            if auth.mode == "apikey" {
-                if let Some((k, v, placement)) = &auth.apikey {
-                    if placement == "queryparams" {
+            // Only touch the query when there is something to add:
+            // Url::query_pairs_mut() on a query-less URL leaves a
+            // trailing "?" in the serialized URL, which the original
+            // never produces (visible in report request URLs and in
+            // the JUnit classname).
+            let apikey_query = auth.mode == "apikey"
+                && auth
+                    .apikey
+                    .as_ref()
+                    .map(|(_, _, placement)| placement == "queryparams")
+                    .unwrap_or(false);
+            let has_query_params = item
+                .request
+                .params
+                .iter()
+                .any(|p| p.enabled && p.kind == "query");
+            if has_query_params || apikey_query {
+                let mut qp = url.query_pairs_mut();
+                for p in item.request.params.iter().filter(|p| p.enabled && p.kind == "query") {
+                    qp.append_pair(&ctx.interpolate(&p.name), &ctx.interpolate(&p.value));
+                }
+                if apikey_query {
+                    if let Some((k, v, _)) = &auth.apikey {
                         // prepare-request.js uses searchParams.set:
                         // an existing pair with the same name is replaced
                         let (k, v) = (ctx.interpolate(k), ctx.interpolate(v));
@@ -1858,7 +2119,7 @@ impl<'a> Executor<'a> {
                                 }
                                 Err(e) => {
                                     let msg = format!("Could not read file {fpath}: {e}");
-                                    println!("{} ({})", strip_extension(&rel), msg);
+                                    print_error_line(&rel, &msg);
                                     result.error = Some(msg);
                                     result.run_duration = started.elapsed().as_secs_f64();
                                     return result;
@@ -1901,7 +2162,7 @@ impl<'a> Executor<'a> {
                         }
                         Err(e) => {
                             let msg = format!("Could not read file {fpath}: {e}");
-                            println!("{} ({})", strip_extension(&rel), msg);
+                            print_error_line(&rel, &msg);
                             result.error = Some(msg);
                             result.run_duration = started.elapsed().as_secs_f64();
                             return result;
@@ -1927,7 +2188,7 @@ impl<'a> Executor<'a> {
                     }
                     Err(e) => {
                         let msg = format!("Failed to parse GraphQL variables: {e}");
-                        println!("{} ({})", strip_extension(&rel), msg);
+                        print_error_line(&rel, &msg);
                         result.error = Some(msg);
                         result.run_duration = started.elapsed().as_secs_f64();
                         return result;
@@ -2091,7 +2352,7 @@ impl<'a> Executor<'a> {
                             set_header(&mut headers, "Authorization", parts.authorization.clone());
                         }
                         Err(e) => {
-                            println!("{} ({})", strip_extension(&rel), e);
+                            print_error_line(&rel, &e);
                             result.error = Some(e);
                             result.run_duration = started.elapsed().as_secs_f64();
                             return result;
@@ -2174,7 +2435,7 @@ impl<'a> Executor<'a> {
                         }
                     }
                     Err(e) => {
-                        println!("{} ({})", strip_extension(&rel), e);
+                        print_error_line(&rel, &e);
                         result.error = Some(e);
                         result.run_duration = started.elapsed().as_secs_f64();
                         return result;
@@ -2193,10 +2454,10 @@ impl<'a> Executor<'a> {
                     }
                     Ok(None) => {}
                     Err(e) => {
-                        println!("{} ({})", strip_extension(&rel), e);
-                        result.error = Some(e);
-                        result.run_duration = started.elapsed().as_secs_f64();
-                        return result;
+                        // run-single-request.js: a token fetch error
+                        // is logged and the request proceeds without
+                        // a token; the run is not failed.
+                        eprintln!("OAuth2 token fetch error: {e}");
                     }
                 }
             }
@@ -2222,7 +2483,7 @@ impl<'a> Executor<'a> {
                 ) {
                     Ok(sig) => set_header(&mut headers, "Authorization", sig),
                     Err(e) => {
-                        println!("{} ({})", strip_extension(&rel), e);
+                        print_error_line(&rel, &e);
                         result.error = Some(e);
                         result.run_duration = started.elapsed().as_secs_f64();
                         return result;
@@ -2266,7 +2527,7 @@ impl<'a> Executor<'a> {
             Ok(c) => c,
             Err(e) => {
                 let msg = e.to_string();
-                println!("{} ({})", strip_extension(&rel), msg);
+                print_error_line(&rel, &msg);
                 result.error = Some(msg);
                 result.run_duration = started.elapsed().as_secs_f64();
                 return result;
@@ -2402,13 +2663,14 @@ impl<'a> Executor<'a> {
             Ok(r) => r,
             Err(e) => {
                 let msg = e.to_string();
-                println!("{} ({})", strip_extension(&rel), msg);
+                print_error_line(&rel, &msg);
                 result.error = Some(msg);
                 result.run_duration = started.elapsed().as_secs_f64();
                 // runtime vars may have been set by pre-request phase in the
                 // original even on error; nothing to persist here
                 self.base_ctx.runtime.clone_from(&ctx.runtime);
                 self.base_ctx.env_vars.clone_from(&ctx.env_vars);
+                self.base_ctx.global_env_vars.clone_from(&ctx.global_env_vars);
                 return result;
             }
         };
@@ -2443,12 +2705,12 @@ impl<'a> Executor<'a> {
             json!(text)
         };
 
+        // run-single-request.js: the path in green, the
+        // " (status text) - N ms" suffix dim.
         println!(
-            "{} ({} {}) - {} ms",
-            strip_extension(&rel),
-            status,
-            status_text,
-            elapsed_ms
+            "{}{}",
+            crate::color::green(&strip_extension(&rel)),
+            crate::color::dim(&format!(" ({status} {status_text}) - {elapsed_ms} ms"))
         );
         if self.options.verbose {
             eprintln!("[verbose] < {status} {status_text} ({http_version})");
@@ -2510,12 +2772,13 @@ impl<'a> Executor<'a> {
                 body: req_data.clone(),
             };
             let scopes = scopes_from_ctx(&ctx, &self.collection.name);
-            match run_script(
+            match run_script_with_sender(
                 ScriptKind::PostResponse,
                 &post_script,
                 scopes,
                 Some(&sreq),
                 Some(&sres),
+                Some(&|cfg: &Value| self.send_script_request(cfg)),
             ) {
                 Ok(out) => {
                     for line in &out.console_output {
@@ -2532,7 +2795,7 @@ impl<'a> Executor<'a> {
                     }
                 }
                 Err(e) => {
-                    eprintln!("[{rel}] Post-response script error:");
+                    eprintln!("{}", crate::color::red(&format!("[{rel}] Post-response script error:")));
                     eprintln!("{e}");
                     result.post_response_test_results = vec![TestResultEntry {
                         description: "Post-Response Script Error".to_string(),
@@ -2549,15 +2812,24 @@ impl<'a> Executor<'a> {
             let mut uid_gen = || self.next_uid();
             let results = run_assertions(&item.request.assertions, &req_info, &res_info, &ctx, &mut uid_gen);
             if !results.is_empty() {
-                println!("Assertions");
+                // The published CLI 1.16.0 prints each assertion as
+                // "assert: <lhs>: <rhs>" with no section header.
                 for r in &results {
-                    let msg = format!("{}: {}", r.lhs_expr, r.rhs_expr);
+                    let msg = format!("assert: {}: {}", r.lhs_expr, r.rhs_expr);
                     if r.status == "pass" {
-                        println!("   ✓ {msg}");
+                        println!(
+                            "{}{}",
+                            crate::color::green("   ✓ "),
+                            crate::color::dim(&msg)
+                        );
                     } else {
-                        println!("   ✕ {msg}");
+                        println!(
+                            "{}{}",
+                            crate::color::red("   ✕ "),
+                            crate::color::red(&msg)
+                        );
                         if let Some(e) = &r.error {
-                            println!("      {e}");
+                            println!("{}", crate::color::red(&format!("      {e}")));
                         }
                     }
                 }
@@ -2584,12 +2856,13 @@ impl<'a> Executor<'a> {
                 body: req_data.clone(),
             };
             let scopes = scopes_from_ctx(&ctx, &self.collection.name);
-            match run_script(
+            match run_script_with_sender(
                 ScriptKind::Tests,
                 &tests_script,
                 scopes,
                 Some(&sreq),
                 Some(&sres),
+                Some(&|cfg: &Value| self.send_script_request(cfg)),
             ) {
                 Ok(out) => {
                     for line in &out.console_output {
@@ -2605,7 +2878,7 @@ impl<'a> Executor<'a> {
                     }
                 }
                 Err(e) => {
-                    eprintln!("[{rel}] Test script error:");
+                    eprintln!("{}", crate::color::red(&format!("[{rel}] Test script error:")));
                     eprintln!("{e}");
                     result.test_results = vec![TestResultEntry {
                         description: "Test Script Error".to_string(),
@@ -2632,6 +2905,7 @@ impl<'a> Executor<'a> {
         // persist runtime var changes for subsequent requests
         self.base_ctx.runtime.clone_from(&ctx.runtime);
         self.base_ctx.env_vars.clone_from(&ctx.env_vars);
+        self.base_ctx.global_env_vars.clone_from(&ctx.global_env_vars);
         result
     }
 }

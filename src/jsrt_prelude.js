@@ -802,7 +802,9 @@ const __state = {
   pendingTests: [],
   console: [],
   timers: [],
-  nextTimerId: 1
+  nextTimerId: 1,
+  sendRequests: [],
+  nextSendId: 1
 };
 globalThis.__state = __state;
 globalThis.__bru_done = false;
@@ -920,6 +922,83 @@ function __readVar(scopeObj, key) {
   return __interpolateValue(scopeObj[key]);
 }
 
+// ------------------------------------------------------------- sendRequest
+// bru.sendRequest: the actual HTTP is performed by the Rust host
+// (Executor::send_script_request) because QuickJS has no network.
+// The prelude queues a cleaned copy of the config; the host polls
+// __bru_pending_send_requests() while driving the job queue, performs
+// the request, and settles the promise via
+// __bru_complete_send_request(), implementing the original's
+// callback contract (bruno-requests/src/scripting/send-request.ts):
+// without a callback the promise rejects on any failure (including
+// non-2xx); with a callback, failures are delivered as
+// callback(error, null) with error.status normalized from the
+// response status, and the promise resolves with undefined unless
+// the callback itself throws.
+function __cleanSendConfig(cfg) {
+  try {
+    return JSON.parse(JSON.stringify(cfg, (k, v) => (typeof v === 'function' || typeof v === 'undefined') ? undefined : v));
+  } catch (e) {
+    return {};
+  }
+}
+function __sendRequest(options, callback) {
+  let cfg;
+  if (typeof options === 'string') {
+    cfg = { url: options };
+  } else if (options && typeof options === 'object') {
+    cfg = options;
+  } else {
+    return Promise.reject(new Error('bru.sendRequest: argument must be a url string or a request config object'));
+  }
+  const entry = {
+    id: __state.nextSendId++,
+    config: __cleanSendConfig(cfg),
+    callback: (typeof callback === 'function') ? callback : null,
+    resolve: null,
+    reject: null,
+    settled: false
+  };
+  const p = new Promise((resolve, reject) => { entry.resolve = resolve; entry.reject = reject; });
+  __state.sendRequests.push(entry);
+  return p;
+}
+globalThis.__bru_pending_send_requests = function () {
+  return JSON.stringify(__state.sendRequests.filter((e) => !e.settled).map((e) => ({ id: e.id, config: e.config })));
+};
+globalThis.__bru_complete_send_request = async function (id, ok, payloadJson) {
+  const entry = __state.sendRequests.find((e) => e.id === id);
+  if (!entry || entry.settled) return;
+  entry.settled = true;
+  const payload = JSON.parse(payloadJson);
+  if (ok) {
+    if (entry.callback) {
+      try {
+        await entry.callback(null, payload);
+        entry.resolve(payload);
+      } catch (e) {
+        entry.reject(e);
+      }
+    } else {
+      entry.resolve(payload);
+    }
+  } else {
+    const err = new Error(payload.message || 'Request failed');
+    if (payload.status !== undefined && payload.status !== null) err.status = payload.status;
+    if (payload.response) err.response = payload.response;
+    if (entry.callback) {
+      try {
+        await entry.callback(err, null);
+        entry.resolve(undefined);
+      } catch (e) {
+        entry.reject(e);
+      }
+    } else {
+      entry.reject(err);
+    }
+  }
+};
+
 // --------------------------------------------------------------------- bru
 function __makeBru() {
   const s = () => __state.scopes;
@@ -986,7 +1065,7 @@ function __makeBru() {
     },
     sleep: (ms) => new Promise((resolve) => globalThis.setTimeout(resolve, ms)),
     isSafeMode: () => true,
-    sendRequest: () => { throw new Error('bru.sendRequest() is not supported by the bru-rs JS runtime: scripts cannot perform HTTP requests'); },
+    sendRequest: (options, callback) => __sendRequest(options, callback),
     runRequest: () => { throw new Error('bru.runRequest() is not supported by the bru-rs JS runtime'); },
     getTestResults: async () => {
       const results = __state.tests.map((t) => ({ status: t.status, description: t.name, error: t.error }));
