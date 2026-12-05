@@ -1,0 +1,20 @@
+meta {
+  name: Query Param Block
+  type: http
+  seq: 7
+}
+
+get {
+  url: {{baseUrl}}/echo
+  body: none
+  auth: none
+}
+
+params:query {
+  extra: yes
+}
+
+assert {
+  res.status: eq 200
+  res.body.query.extra: eq yes
+}

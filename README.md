@@ -152,16 +152,23 @@ original CLI.
   stored refresh token follows the desktop app's semantics, gated
   on `auto_refresh_token`.
 
-Proposed exceptions — places where the original has a bug and
-bru-rs deliberately does not reproduce it (details in
-`docs/SPEC.md` section 9):
+Matched to the original, bugs included — the following are bugs
+in the published 1.16.0 that bru-rs reproduces on purpose
+(drop-in parity outranks the corrected behaviour; do not "fix"
+these back — details in `docs/SPEC.md` section 9.1):
 
-- The original does not send parameters from a `query {}` block;
-  bru-rs sends them.
-- The original 1.16.0 cannot parse `params:path` / `params:query`
-  blocks (grammar bug); bru-rs accepts them.
-- Secret variables resolve to `''`; the published 1.16.0 resolves
-  them to the string `null` (the source tree returns `''`).
+- Parameters from a `query {}` block are never sent: the
+  original parses and interpolates them but has no code that
+  applies them to the URL, and neither does bru-rs.
+- `params:path` / `params:query` blocks cannot be parsed by the
+  original 1.16.0 (grammar bug); a file using one fails with
+  `Cannot read properties of undefined (reading 'headers')`,
+  counts as a failed request, and the run exits 1 — exactly as
+  in the original.
+- Secret variables resolve to the string `null` at every
+  interpolation site (URL, headers, body), as the published
+  1.16.0 does (the source tree returns `''`; the published CLI
+  was chosen as the oracle).
 
 Other remaining differences from the published 1.16.0 CLI:
 

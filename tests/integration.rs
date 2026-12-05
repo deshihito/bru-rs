@@ -4,8 +4,10 @@
 //! They run the built `bru` binary against a fixture collection served by a
 //! local Python echo server (tests/fixtures/echo_server.py, port 18741).
 //! The expected per-request assertion outcomes below are exactly what the
-//! original CLI produced on the same fixtures, except for the documented
-//! divergences (original bugs not reproduced, and the JS exclusion).
+//! original CLI produced on the same fixtures. Since the 2026-12-05
+//! drop-in decision (docs/SPEC.md §9.1), that includes the original's
+//! bugs: `query {}` params are not sent, `params:path` / `params:query`
+//! files are rejected, and secret variables interpolate as `null`.
 
 use std::collections::HashMap;
 use std::fs;
@@ -196,14 +198,16 @@ fn full_collection_matches_original_v1_16_0() {
     // The scripted request's test() runs and passes.
     assert_eq!(summary["totalTests"], 1);
     assert_eq!(summary["passedTests"], 1);
-    // Original: 3 failed assertions; bru-rs: 2. The difference is the
-    // `query {}` block param, which the original v1.16.0 silently drops
-    // (SPEC §9.1) but bru-rs applies.
-    assert_eq!(summary["failedAssertions"], 2);
+    // 3 failed assertions, exactly as the original: the `query {}`
+    // block param is silently dropped by the original v1.16.0 (it
+    // parses and interpolates it but never applies it to the URL),
+    // and bru-rs now reproduces that bug by design (SPEC §9.1), so
+    // `res.body.query.extra` fails here just as it does there.
+    assert_eq!(summary["failedAssertions"], 3);
 
     let failed = failed_asserts_by_file(&report);
     let expected: HashMap<&str, usize> = [
-        ("01-get-echo.bru", 0),
+        ("01-get-echo.bru", 1), // res.body.query.extra: query {} not sent, as in the original
         ("02-post-json.bru", 0),
         ("03-post-form.bru", 1), // form.count: '3' (string) vs 3, same as original
         ("05-bearer.bru", 0),
@@ -247,16 +251,54 @@ fn form_urlencoded_body_is_sent() {
 }
 
 #[test]
-fn path_params_block_is_accepted() {
-    // The original v1.16.0 cannot run this file at all (grammar bug,
-    // SPEC §9.2); bru-rs runs it and substitutes the path param.
+fn params_blocks_are_rejected_like_the_original() {
+    // The published CLI 1.16.0 cannot parse `params:path` /
+    // `params:query` blocks (its bundled @usebruno/lang 0.12.0 grammar
+    // cannot reach the `params` rule). Measured against the oracle:
+    // the request never executes, it is reported failed with the
+    // message below, the summary counts it as a failed request, and
+    // the run exits 1. bru-rs reproduces this by design (SPEC §9.1).
+    // (In recursive folder runs the oracle additionally dies on an
+    // unhandled promise rejection — a timing race, not reproduced;
+    // see SPEC §9.1.)
     ensure_server();
-    let dir = stage_collection("pathparam", &["04-path-param.bru"]);
-    let out = run_bru(&dir, &["run", "04-path-param.bru", "--env", "local", "-o", "report.json", "-f", "json"]);
-    assert_eq!(out.status, Some(0), "stdout:\n{}", out.stdout);
-    let report = out.report.expect("JSON report was written");
-    let failed = failed_asserts_by_file(&report);
-    assert_eq!(failed.get("04-path-param.bru"), Some(&0));
+    for file in [
+        "04-path-param.bru",
+        "05-path-param.bru",
+        "06-empty-path-param.bru",
+        "07-query-param-block.bru",
+    ] {
+        let dir = stage_collection("paramsreject", &[file]);
+        let out = run_bru(
+            &dir,
+            &["run", file, "--env", "local", "-o", "report.json", "-f", "json"],
+        );
+        assert_eq!(out.status, Some(1), "{file} stdout:\n{}", out.stdout);
+        let stem = file.trim_end_matches(".bru");
+        assert!(
+            out.stdout.contains(&format!(
+                "{stem} (Cannot read properties of undefined (reading 'headers'))"
+            )),
+            "{file} stdout:\n{}",
+            out.stdout
+        );
+        assert!(
+            out.stdout.contains("Requests:    0 passed, 1 failed, 1 total"),
+            "{file} stdout:\n{}",
+            out.stdout
+        );
+        let report = out.report.expect("JSON report was written");
+        let summary = &report["summary"];
+        assert_eq!(summary["totalRequests"], 1, "{file}");
+        assert_eq!(summary["passedRequests"], 0, "{file}");
+        assert_eq!(summary["failedRequests"], 1, "{file}");
+        let result = &report["results"][0];
+        assert_eq!(
+            result["error"],
+            "Cannot read properties of undefined (reading 'headers')",
+            "{file}"
+        );
+    }
 }
 
 #[test]
@@ -371,7 +413,10 @@ fn env_proxy_and_noproxy_flag() {
         &["run", "01-get-echo.bru", "--env", "local", "-o", "report.json", "-f", "json"],
         &[("HTTP_PROXY", &proxy_url), ("no_proxy", "")],
     );
-    assert_eq!(out.status, Some(0), "stdout:\n{}", out.stdout);
+    // Exit 1: 01-get-echo's `res.body.query.extra` assertion fails
+    // because `query {}` params are not sent (original bug, §9.1);
+    // the proxy assertions below are what this test is about.
+    assert_eq!(out.status, Some(1), "stdout:\n{}", out.stdout);
     let report = out.report.expect("JSON report was written");
     assert_eq!(report["results"][0]["response"]["data"]["headers"]["x-proxied"], "yes");
     // --noproxy disables the env proxy.
@@ -380,7 +425,7 @@ fn env_proxy_and_noproxy_flag() {
         &["run", "01-get-echo.bru", "--env", "local", "--noproxy", "-o", "report.json", "-f", "json"],
         &[("HTTP_PROXY", &proxy_url), ("no_proxy", "")],
     );
-    assert_eq!(out.status, Some(0), "stdout:\n{}", out.stdout);
+    assert_eq!(out.status, Some(1), "stdout:\n{}", out.stdout);
     let report = out.report.expect("JSON report was written");
     assert!(report["results"][0]["response"]["data"]["headers"].get("x-proxied").is_none());
 }
@@ -402,13 +447,14 @@ fn collection_proxy_and_bypass() {
     };
     write_bruno_json("");
     let out = run_bru(&dir, &["run", "01-get-echo.bru", "--env", "local", "-o", "report.json", "-f", "json"]);
-    assert_eq!(out.status, Some(0), "stdout:\n{}", out.stdout);
+    // Exit 1 for the same `query {}` reason as in env_proxy_and_noproxy_flag.
+    assert_eq!(out.status, Some(1), "stdout:\n{}", out.stdout);
     let report = out.report.expect("JSON report was written");
     assert_eq!(report["results"][0]["response"]["data"]["headers"]["x-proxied"], "yes");
     // bypassProxy matching the target host skips the proxy.
     write_bruno_json("127.0.0.1");
     let out = run_bru(&dir, &["run", "01-get-echo.bru", "--env", "local", "-o", "report.json", "-f", "json"]);
-    assert_eq!(out.status, Some(0), "stdout:\n{}", out.stdout);
+    assert_eq!(out.status, Some(1), "stdout:\n{}", out.stdout);
     let report = out.report.expect("JSON report was written");
     assert!(report["results"][0]["response"]["data"]["headers"].get("x-proxied").is_none());
 }
@@ -547,7 +593,10 @@ fn not_in_collection_exits_4() {
 }
 
 /// Stage the final-integration fixture collection (scripts, auth,
-/// secret vars, path params, decomment, runner control flow).
+/// secret vars, decomment, runner control flow). The path-param
+/// fixtures that used to live here moved to `divergence/`: files with
+/// `params:path` / `params:query` blocks are now rejected, matching
+/// the published CLI 1.16.0 (SPEC §9.1).
 fn stage_final_collection(tag: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!("bru-rs-it-{}-{tag}", std::process::id()));
     if dir.exists() {
@@ -647,6 +696,43 @@ fn default_environment_fallback_and_secret_vars() {
     let report = out.report.expect("JSON report was written");
     let failed = failed_asserts_by_file(&report);
     assert_eq!(failed.get("11-secret.bru"), Some(&0));
+}
+
+#[test]
+fn secret_vars_interpolate_as_null_at_all_sites() {
+    // The published CLI 1.16.0 resolves env-file secret variables to
+    // JS null, which its interpolation renders as the literal string
+    // "null" at every site — measured against the oracle on this
+    // exact fixture: URL path `/echo/nullx`, query `q=null`, header
+    // `X-Secret: null`, JSON body `{"v": "null"}` (and the bearer
+    // token on the wire). bru-rs reproduces this by design
+    // (SPEC §9.1); the ref source tree's '' was not followed.
+    ensure_server();
+    let dir = stage_final_collection("secretsites");
+    let out = run_bru(
+        &dir,
+        &["run", "18-secret-sites.bru", "-o", "report.json", "-f", "json"],
+    );
+    assert_eq!(
+        out.status,
+        Some(0),
+        "stdout:\n{}\nstderr:\n{}",
+        out.stdout, out.stderr
+    );
+    let report = out.report.expect("JSON report was written");
+    let failed = failed_asserts_by_file(&report);
+    assert_eq!(failed.get("18-secret-sites.bru"), Some(&0));
+    // The remaining sites are checked on the wire values in the
+    // report (the assert DSL's bare `null` is JS null, not the string
+    // "null", so .bru asserts cannot express them — the oracle shows
+    // the same assert outcomes on this fixture for the same reason).
+    let result = &report["results"][0];
+    assert_eq!(result["request"]["url"], "http://127.0.0.1:18741/echo/nullx?q=null");
+    assert_eq!(result["request"]["headers"]["X-Secret"], "null");
+    let data = &result["response"]["data"];
+    assert_eq!(data["query"]["q"], "null");
+    assert_eq!(data["headers"]["x-secret"], "null");
+    assert_eq!(data["body"]["v"], "null");
 }
 
 #[test]

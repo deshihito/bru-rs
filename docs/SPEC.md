@@ -144,7 +144,7 @@ item = {
 - `vars:externalsecrets:<名前> { ... }` — 外部シークレットストア参照。v1 実装対象外
 - `extends <環境名>` — 環境継承。本家は `--env` 指定時に extends チェーンを解決し、祖先の変数を下位に敷く（`bruno-cli/src/utils/environment.js` の `resolveEnvironmentInheritance`）。`--env-file` 指定時は解決しない。v1 実装は extends を無視する
 - 同名変数は後勝ち。ただし secret は通常変数より優先される（`bruno-common/src/utils/environment-variables.ts` の `toVariablesMap`）
-- 実装: bru-rs も秘密変数の名前を値 `''` で変数マップに入れる（`~` 付きの disabled な secret は入れない）。`--env-var` で実値を注入できる。npm 公開版 v1.16.0 では秘密変数が文字列 `null` に補間される実測結果があるが、これは ref-bruno（`envToJson.js` L137/168 は値 `''`）と異なるため ref 側に合わせた（§9.6 の 14）
+- 実装: bru-rs は秘密変数の名前を値 `"null"`（文字列）で変数マップに入れる（`~` 付きの disabled な secret は入れない）。`--env-var` で実値を注入できる。npm 公開版 v1.16.0 では秘密変数が全補間箇所で文字列 `null` になる実測結果があり、2026-12-05 のユーザー判断で公開版側に寄せた（ref-bruno の `envToJson.js` L137/168 は値 `''`。§9.1 の 3）
 
 ### 4.2 変数の優先順位と補間
 
@@ -236,7 +236,7 @@ item = {
 
 - URL を補間した後、本家はスキームが無ければ `http://` を補う。実装も補完する（§9.5）
 - パスパラメータ（type=path）: 本家はパスセグメント単位で置換し、値が空または未設定のパラメータは `:名前` のまま残す。OData 形式（`Entity('key')` 等）のセグメント内置換にも対応する。実装も `interpolate-vars.js` の置換規則を移植した（セグメント単位置換、空値・未設定・disabled は `:名前` を残す、OData セグメント内置換）
-- クエリパラメータ: 実装は params の type=query を URL に付加する（`query {}` ブロック分を含む。本家との差異は §9.1）。apikey 認証が queryparams 配置の場合は `searchParams.set` 相当で同名を置換する
+- クエリパラメータ: 実装は params の type=query のうち `params:query` 由来のものだけを URL に付加し、`query {}` ブロック由来のものは付加しない（本家のバグを再現。§9.1 の 1）。なお `params:query` を使うファイル自体は §9.1 の 2 により実行前に失敗するため、実際に付加が起きる経路は通常存在しない。apikey 認証が queryparams 配置の場合は `searchParams.set` 相当で同名を置換する
 
 ### 6.3 ヘッダ
 
@@ -379,10 +379,13 @@ npm 公開の `@usebruno/cli@1.16.0` を実機で動かして確定したもの�
 
 突き合わせ条件: `@usebruno/cli` v1.16.0（npm 一時導入）と bru-rs を、同一のフィクスチャコレクション（`tests/fixtures/collection`、ローカル echo サーバー `tests/fixtures/echo_server.py`）で実行し、終了コード・リクエスト毎の成否・assert 結果・JSON レポートを比較した。再現テストは `tests/integration.rs`。
 
-### 9.1 本家のバグを再現していないもの（意図された挙動側に倒した）
+### 9.1 本家のバグを再現しているもの（2026-12-05 ユーザー判断「本家に寄せて」）
 
-1. **`query {}` ブロックのパラメータを本家は送信しない。** v1.16.0 の CLI は query ブロックをパースして補間までするが、URL へ付加するコードが存在しない（`bruno-cli/src/runner/prepare-request.js` に適用箇所なし）。bru-rs は付加する。フィクスチャ 01-get-echo の `res.body.query.extra` は本家のみ fail する（本家 3 件 fail / bru-rs 2 件 fail の差分はこの 1 件のみ）。
-2. **`params:path` / `params:query` ブロックを本家は受理できない。** v1.16.0 同梱の `@usebruno/lang` 0.12.0 では文法規則 `params` が `BruFile` から到達不能で、フォルダ再帰実行では全体がパースエラーで異常終了し、単体指定では対象リクエストが failed になる。bru-rs は ref-bruno（新しめ）の文法に従い受理し、パスパラメータ置換とクエリ付加を行う（フィクスチャは `tests/fixtures/divergence/04-path-param.bru` に分離）。
+かつて「例外提案」として再現しなかった3件は、ユーザー判断により公開版 1.16.0 の挙動へ寄せた。**いずれも本家のバグであり、意図的に再現している。将来の読者は「修正」して戻さないこと。** drop-in 互換が、直した挙動を保つことより優先される。
+
+1. **`query {}` ブロックのパラメータを送信しない。** v1.16.0 の CLI は query ブロックをパースして補間までするが、URL へ付加するコードが存在しない（`bruno-cli/src/runner/prepare-request.js` に適用箇所なし）。bru-rs も付加しない（モデルには保持し、URL 適用時に `query {}` 由来のペアだけを除外する）。検証: 共有フィクスチャ（`tests/fixtures/collection`）で本家との diff が完全に解消した — stdout（タイミング正規化後）、JSON summary（failedAssertions 3 を含む全フィールド）、JUnit（timestamp/hostname/time を正規化）がすべて一致。
+2. **`params:path` / `params:query` ブロックを本家どおり受理しない。** v1.16.0 同梱の `@usebruno/lang` 0.12.0 では文法規則 `params` が `BruFile` から到達不能。実測した本家の挙動: CLI の `bruToJson` ラッパがパース失敗を reject された Promise に変換するため、対象リクエストは実行されず `01-path-param (Cannot read properties of undefined (reading 'headers'))` と表示されて failed になり、summary では failedRequests に数えられ、終了コードは 1（単体指定・フォルダ指定・対象ファイルのみの再帰実行で確認）。bru-rs も同じ文面・集計・終了コードで失敗させる。なお再帰実行で通常ファイルが混在する場合、本家は未処理の Promise rejection により ohm のパースエラーとスタックトレースを stderr に出して異常終了することがある（通常リクエストが残っている間に発火するためで、タイミング依存。対象ファイルのみの場合は発火せず、報告付き単体実行ではハングするケースも観測した）。この異常終了はレースであり安定したインターフェースではないため、bru-rs は安定部分（リクエスト失敗）までを再現し、異常終了そのものは再現しない。フィクスチャは `tests/fixtures/divergence/04〜07` に分離し、統合テスト `params_blocks_are_rejected_like_the_original` が単体実行の文面・集計・終了コード・レポートの error を固定する。final-collection にあった 13/14（params:path 使用）は divergence へ移動した。
+3. **秘密変数は文字列 `null` に補間される。** 公開版 1.16.0 の `envToJson` は秘密変数の値を JS の null のまま残し、補間時に文字列 `null` として描画される。実測した箇所はすべて `null`: URL パス（`/echo/nullx`）、URL クエリ（`q=null`）、ヘッダ（`X-Secret: null`）、JSON ボディ（`{"v": "null"}`）、Bearer トークン（`Bearer null`）。bru-rs は環境ファイルの秘密変数を変数マップへ `"null"` で入れることで全補間箇所を一致させた（ref-bruno の `envToJson.js` が返す `''` には合わせない）。グローバル環境（yml）の秘密変数も同じく `"null"` にした。公開版 1.16.0 にはグローバル環境機能自体がないためオラクルは存在せず、環境ファイルとの一貫性を仕様とした。なお JS の `bru.getVar` で秘密変数を引いた場合、公開版は JS の null を返すが bru-rs は文字列 `"null"` を返す（JS まわりは §9.6 の 13 のとおり ref を正とする方針を維持）。
 
 ### 9.2 形式・集計の差異（実測で確定）
 
@@ -414,10 +417,10 @@ npm 公開の `@usebruno/cli@1.16.0` を実機で動かして確定したもの�
 
 ### 9.6 最終統合（2026-12-04、JS 配線・認証配線・残件）
 
-突き合わせ条件: `tests/fixtures/final-collection`（スクリプト付きコレクション: pre での変数設定＋URL/ヘッダ書き換え、post の test()、setNextRequest の分岐、stopExecution、OAuth2（モックトークンサーバー＋echo）、WSSE/OAuth1/EdgeGrid のヘッダ、秘密変数、デフォルト環境、decomment JSON、空値パスパラメータ、apikey set）を bru-rs で実行し、全リクエスト成功・終了コード 0・OAuth2 トークン取得が run 内で1回のみ、を確認した（統合テスト `final_collection_scripts_auth_and_runner_control` 他）。NTLM は簡易 NTLM サーバー（Type2 を返すスクラッチ実装）で Type1→Type2→Type3 の完了と MIC が非ゼロで書かれることを実測した。skipRequest は専用フィクスチャで本家形状（statusText・preRequestTestResults の保持）どおりの skipped 結果になることを確認した。本家 npm 版との比較は下記 13 の制約のため部分実施。
+突き合わせ条件: `tests/fixtures/final-collection`（スクリプト付きコレクション: pre での変数設定＋URL/ヘッダ書き換え、post の test()、setNextRequest の分岐、stopExecution、OAuth2（モックトークンサーバー＋echo）、WSSE/OAuth1/EdgeGrid のヘッダ、秘密変数、デフォルト環境、decomment JSON、apikey set）を bru-rs で実行し、全リクエスト成功・終了コード 0・OAuth2 トークン取得が run 内で1回のみ、を確認した（統合テスト `final_collection_scripts_auth_and_runner_control` 他）。NTLM は簡易 NTLM サーバー（Type2 を返すスクラッチ実装）で Type1→Type2→Type3 の完了と MIC が非ゼロで書かれることを実測した。skipRequest は専用フィクスチャで本家形状（statusText・preRequestTestResults の保持）どおりの skipped 結果になることを確認した。本家 npm 版との比較は下記 13 の制約のため部分実施。
 
 13. **npm 公開版 v1.16.0 は ref-bruno の v1.16.0 ソースより古い。** 実測で確認した差: (a) 同梱 `@usebruno/lang` 0.12.0 の文法が `auth:wsse` / `auth:oauth1` / `auth:akamai-edgegrid` / `auth:apikey` / `params:path` ブロックを受理できず、該当ファイルを含むコレクション実行がパースエラーで異常終了する。(b) 同梱 bruno-js には `bru.runner` がなく setNextRequest / stopExecution が例外になる。(c) OAuth2 のトークン取得が発動せず（モックサーバーへのアクセス 0 回）Authorization ヘッダが付かない。(d) 結果 JSON の形が古い（`runtime` フィールドを持ち `status` / `name` / `path` がない、summary は 9 フィールド）。(e) `--reporter-json` 等のオプション自体がない。したがって JS・認証まわりの正は §9.5 の Cookie と同様に ref-bruno ソースとし、npm 版とは意図的に異なる。
-14. **秘密変数の補間。** npm 版では `{{secretName}}` が文字列 `null` に解決される（実測: パスが `/echo/nullx` になった）。ref-bruno の `envToJson.js` は値 `''` を返すため、bru-rs は `''` に解決する（パスは `/echo/x`）。ref を正とした意図的差異。
+14. **秘密変数の補間。** npm 版では `{{secretName}}` が文字列 `null` に解決される（実測: パスが `/echo/nullx` になった）。ref-bruno の `envToJson.js` は値 `''` を返す。当初は ref を正として `''` に解決していたが、2026-12-05 のユーザー判断で公開版に寄せ、現在は全補間箇所で `null` に解決する（§9.1 の 3）。
 15. **JUnit のバイト差。** §8.6 のとおり。bru-rs は ref-bruno の junit.js の形式（`file` 属性、classname はパス、XML 宣言に encoding 付き）を実装する。属性順と改行は xmlbuilder の整形に完全には一致しない。
 16. **コンソール出力の色付け。** bru-rs は色コードを一切出さない。本家は chalk で、色対応端末では色付けする（この環境の pty 実測では無色だった）。記号（✓/✕）と文面は一致させるが、色は再現しない。
 17. **残る未実装・制約。** (a) digest 認証は本家どおり MD5 のみ（MD5-sess / SHA-256 / auth-int は本家にも無い）。awsv4 の profileName 解決は `~/.aws/credentials` のみで `~/.aws/config` を見ない。awsv4 の canonical URI は既存の `%XX` を再エンコードする（aws4 の encodeURI 方式とはエンコード済みパスで差が出うる）。multipart ボディの awsv4 署名はペイロードハッシュを空ボディで計算する。(b) OAuth2 の authorization_code 対話ステップ（ブラウザ認可）と自動リフレッシュは未実装。(c) NTLM は reqwest のコネクションプールでの再利用が前提で、サーバーが接続を切る場合はハンドシェイクが成立しないことがある。キー交換を行うサーバー構成では MIC のセッションキーが本家（axios-ntlm）と異なる可能性がある。(d) JS のグローバル環境変数と `bru.sendRequest` は未対応（後者は明示エラー）。(e) HTML レポーターは実装済みだが本家（CDN 依存の Vue SPA）とは構造が異なる（§8.4）。
@@ -431,8 +434,8 @@ npm 公開の `@usebruno/cli@1.16.0` を実機で動かして確定したもの�
 解消した差異:
 
 19. **コンソール出力。** (a) 色付けを実装（`src/color.rs`）: chalk 3 / supports-color 7.2 準拠のレベル検出（TTY、`FORCE_COLOR`、`--color`。`NO_COLOR` は本家が honor しないため bru-rs もしない）、改行をまたぐ場合は chalk と同じく閉じて開き直す。pty 実測で色付き stdout がオラクルとバイト一致（タイミング値除く）。(b) assert 行は `assert: <lhs>: <rhs>` 形式にし、「Assertions」「Tests」の見出し行を削除（公開版の形式）。(c) サマリーは cli-table3 の表をやめ、公開版の bold 3行（`Requests:` / `Tests:` / `Assertions:`、ラベル12桁）＋緑/赤の部分色付けにした。(d) 実行見出し `Running Request` / `Running Folder` / `Running Folder Recursively`（yellow、末尾スペース＋改行込み）を追加。(e) `-o` 使用時の書き出し行は `Wrote results to <path>`（公開版）。`--reporter-*` は公開版に無いため ref 形式の `Wrote <format> results to <path>` を維持。
-20. **JSON レポート summary。** 公開版の9フィールドとその集計（assert/test を持つリクエストは失敗しても passed、failedRequests は「assert/test なし＋エラー」のみ）に変更。フィクスチャ実測で summary は §9.1 の query バグ由来の1件（failedAssertions 3 vs 2）を除き全フィールド一致。`results[]` の追加フィールド（name/path/status/runDuration、pre/post テスト結果）は公開版に受け皿が無いため残置（README に明記）。
-21. **JUnit。** 公開版 junit.js のバイト形式に全面変更（宣言 `<?xml version="1.0"?>`、2スペースインデント、末尾改行なし、testsuite 属性順 name/errors/failures/skipped/tests/timestamp/hostname/time、file 属性なし、classname はリクエスト URL、testcase time は runtime/件数）。実測 diff は §9.1 の例外スイートを除き一致（timestamp/hostname/time を正規化）。§9.6 の 15 は解消。
+20. **JSON レポート summary。** 公開版の9フィールドとその集計（assert/test を持つリクエストは失敗しても passed、failedRequests は「assert/test なし＋エラー」のみ）に変更。当時は §9.1 の query バグ由来の1件（failedAssertions 3 vs 2）を除き全フィールド一致だったが、その1件も §9.8 で解消し、現在は全フィールド一致。`results[]` の追加フィールド（name/path/status/runDuration、pre/post テスト結果）は公開版に受け皿が無いため残置（README に明記）。
+21. **JUnit。** 公開版 junit.js のバイト形式に全面変更（宣言 `<?xml version="1.0"?>`、2スペースインデント、末尾改行なし、testsuite 属性順 name/errors/failures/skipped/tests/timestamp/hostname/time、file 属性なし、classname はリクエスト URL、testcase time は runtime/件数）。実測 diff は当時 §9.1 の例外スイートを除き一致（timestamp/hostname/time を正規化）だったが、そのスイートも §9.8 で一致。§9.6 の 15 は解消。
 22. **HTML レポーター。** 公開版同梱の `html-template.html`（Vue 3 + naive-ui を unpkg CDN から読む実物テンプレート）をバンドルし、`__RESULTS_JSON__` を JSON レポートで置換する公開版と同一の構成にした。サーバーは立てない（公開版も立てない）。§9.6 の 17(e) は解消。
 23. **URL の末尾 `?`。** クエリパラメータが無い場合でも `Url::query_pairs_mut()` を呼ぶことで URL 文字列に `?` が残り、レポートの request.url と JUnit classname が本家とずれていた。追加するパラメータがある場合のみ触るよう修正。
 24. **`bru.sendRequest`。** 実装した（`src/jsrt.rs` のホスト決済＋ `Executor::send_script_request`）。文字列 URL / Axios 設定オブジェクト、補間なし、Cookie jar を経由しない同一トランスポート、コールバック契約（失敗時は `callback(error, null)`、error.status 正規化、コールバックが投げた場合のみ reject）まで ref ソースどおり。fire-and-forget のコールバックもスクリプト終了前に決済する。なお公開版 1.16.0 の @usebruno/js には sendRequest 自体が存在しない（ref が唯一の仕様）。
@@ -441,4 +444,8 @@ npm 公開の `@usebruno/cli@1.16.0` を実機で動かして確定したもの�
 27. **`bru import` / `bru docs`。** 公開版 1.16.0 には両コマンド自体が存在しない（yargs の Unknown arguments になることを実測）。そのため ref ツリーの CLI を仕様としてサブセット実装した（`src/import.rs` / `src/docs.rs`）。import: OpenAPI 3.x / Swagger 2.0（$ref 解決、オブジェクトスキーマのクエリパラメータ展開、本文の例生成、servers → baseUrl 環境、tags/path グルーピング、basic/bearer/apikey 配置）と Postman v2.x（フォルダ木、URL/ヘッダ/ボディ/認証、コレクション変数、`--env` 環境、インポートレポート）を bru / opencollection(yml) / `--output-file` JSON で出力。docs generate: HTML シェル・ファイル名・メッセージ・環境/タグ絞り込み・git リンク・終了コードは bruno-common の api-docs と同一、埋め込み OpenCollection YAML はサブセット変換。未完: WSDL 変換（約1,490行＋wsdl-core）、Postman スクリプト変換（約3,300行）、yml ライタの完全な filestore 互換、OpenAPI 3.1 固有構文。§9.6 の 18 はこの範囲で解消。
 28. **`--version`。** クレートバージョン（0.1.0）を出していたため、再現対象の CLI バージョン `1.16.0` を出すよう変更。
 
-残る差異は §9.1（例外提案2件）、§9.6 の 14（秘密変数の `''` 解決、例外提案として残置）、20 の results[] 追加フィールド、および 27 の未完範囲のみ。
+残る差異は 20 の results[] 追加フィールド、および 27 の未完範囲のみ（§9.1 の例外提案は §9.8 で全て解消）。
+
+### 9.8 本家寄せ（2026-12-05、例外提案3件を公開版へ一致）
+
+ユーザー判断「本家に寄せて」により、§9.1 の例外提案3件（query {} 未送信、params ブロック受理不可、秘密変数の `null` 解決）をすべて公開版 1.16.0 の挙動へ移した。詳細と実測根拠は §9.1 の各項に記載。検証: 共有フィクスチャで stdout / JSON summary / JUnit が本家と完全一致（query 由来の最後の差分が解消）。統合テストは `full_collection_matches_original_v1_16_0`（failedAssertions 3 に更新）、`params_blocks_are_rejected_like_the_original`（旧 `path_params_block_is_accepted` を置き換え）、`secret_vars_interpolate_as_null_at_all_sites`（新規、ワイヤ値で検証）、`default_environment_fallback_and_secret_vars`（11-secret の期待パスを `/echo/nullx` に更新）。
